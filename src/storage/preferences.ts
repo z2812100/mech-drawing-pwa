@@ -19,6 +19,7 @@ export function getDefaultPreferences(): AppPreferences {
     baseLineWidth: 2.6,
     angleSnap: true,
     rulerAngleSnap: true,
+    pointSnap: true,
     showCrosshair: true,
     waveColor: '#334155',
     eraserPixelRadius: 16,

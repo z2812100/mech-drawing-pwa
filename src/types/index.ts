@@ -12,6 +12,7 @@ export type LinePresetId =
 
 export type ToolMode =
   | 'freehand'
+  | 'point'
   | 'line'
   | 'circle'
   | 'arc'
@@ -61,7 +62,7 @@ export interface Point3D {
   z: number;
 }
 
-export type StrokeKind = 'freehand' | 'line' | 'circle' | 'arc' | 'eraser-pixel';
+export type StrokeKind = 'freehand' | 'point' | 'line' | 'circle' | 'arc' | 'eraser-pixel';
 
 export interface StrokeEntity {
   id: string;
@@ -259,6 +260,7 @@ export interface AppPreferences {
   baseLineWidth: number; // default 2.6
   angleSnap: boolean;
   rulerAngleSnap: boolean;
+  pointSnap: boolean;
   showCrosshair: boolean;
   waveColor: '#334155' | '#DC2626';
   eraserPixelRadius: number;

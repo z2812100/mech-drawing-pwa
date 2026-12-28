@@ -6,9 +6,11 @@ import {
   Eraser,
   Grid,
   Hand,
+  Magnet,
   Maximize,
   Minus,
   Pencil,
+  PlusCircle,
   Redo2,
   Ruler,
   SlidersHorizontal,
@@ -24,6 +26,7 @@ interface DrawingPaletteProps {
   waveColor: '#334155' | '#DC2626';
   examSimMode: boolean;
   angleSnap: boolean;
+  pointSnap: boolean;
   rulerVisible: boolean;
   compassVisible: boolean;
   showCrosshair: boolean;
@@ -38,6 +41,7 @@ interface DrawingPaletteProps {
   onSelectPreset: (preset: LinePresetId) => void;
   onToggleWaveColor: () => void;
   onToggleAngleSnap: () => void;
+  onTogglePointSnap: () => void;
   onToggleRuler: () => void;
   onToggleCompass: () => void;
   onToggleCrosshair: () => void;
@@ -131,6 +135,7 @@ export const DrawingPalette: React.FC<DrawingPaletteProps> = ({
   waveColor,
   examSimMode,
   angleSnap,
+  pointSnap,
   rulerVisible,
   compassVisible,
   showCrosshair,
@@ -145,6 +150,7 @@ export const DrawingPalette: React.FC<DrawingPaletteProps> = ({
   onSelectPreset,
   onToggleWaveColor,
   onToggleAngleSnap,
+  onTogglePointSnap,
   onToggleRuler,
   onToggleCompass,
   onToggleCrosshair,
@@ -226,7 +232,14 @@ export const DrawingPalette: React.FC<DrawingPaletteProps> = ({
           onClick={() => onSelectTool('freehand')}
           icon={<Pencil className="w-4 h-4" />}
           label={examSimMode ? '铅笔' : '画笔'}
-          title="铅笔运笔：空白处自由绘，贴物理尺边自动拉直线，贴圆规笔脚自动扫圆弧"
+          title="铅笔运笔：贴尺轻点直接打点、拖动拉直线，贴圆规笔脚扫圆弧，空白处自由绘"
+        />
+        <ToolButton
+          active={toolMode === 'point'}
+          onClick={() => onSelectTool('point')}
+          icon={<PlusCircle className="w-4 h-4" />}
+          label="打点"
+          title="精准打点工具：可在尺边刻度上直接定点、微调对准后抬笔落点，自动微吸附交点与端点"
         />
         {!examSimMode && (
           <>
@@ -303,6 +316,13 @@ export const DrawingPalette: React.FC<DrawingPaletteProps> = ({
           icon={<Compass className="w-4 h-4" />}
           label="圆规"
           title="物理圆规/分规：画圆、截弧、锁距搬运“宽相等”（仅手指搬运，Pencil 扫弧）"
+        />
+        <ToolButton
+          active={pointSnap}
+          onClick={onTogglePointSnap}
+          icon={<Magnet className="w-4 h-4" />}
+          label="微吸附"
+          title="轻度手感微吸附：尺子摆 0°/45°/90° 防手抖偏歪，尺边/笔尖/圆规轻吸已打点与交点"
         />
         {!examSimMode && (
           <>

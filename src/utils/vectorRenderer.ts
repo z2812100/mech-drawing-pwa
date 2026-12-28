@@ -274,7 +274,33 @@ export function drawUserStroke(ctx: CanvasRenderingContext2D, stroke: StrokeEnti
   ctx.lineWidth = stroke.width;
   ctx.setLineDash(getDashForStrokePreset(stroke.preset));
 
-  if (stroke.kind === 'freehand') {
+  if (stroke.kind === 'point') {
+    const p = stroke.points[0];
+    const r = Math.max(3.0, Math.min(4.6, stroke.width * 1.35));
+    const arm = r + 3.2;
+    ctx.setLineDash([]);
+    // Subtle white halo keeps marked drafting points legible even right on top of thick lines
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r + 1.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Precision drafting crosshair ticks
+    ctx.strokeStyle = stroke.color;
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.moveTo(p.x - arm, p.y);
+    ctx.lineTo(p.x + arm, p.y);
+    ctx.moveTo(p.x, p.y - arm);
+    ctx.lineTo(p.x, p.y + arm);
+    ctx.stroke();
+
+    // Crisp solid core dot
+    ctx.fillStyle = stroke.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (stroke.kind === 'freehand') {
     drawSmoothPath(ctx, stroke.points);
   } else if (stroke.kind === 'line' && stroke.points.length >= 2) {
     if (stroke.preset === 'wave') {

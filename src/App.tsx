@@ -678,6 +678,7 @@ export const App: React.FC = () => {
           waveColor={prefs.waveColor}
           examSimMode={examSimMode}
           angleSnap={prefs.angleSnap}
+          pointSnap={prefs.pointSnap}
           rulerVisible={ruler.visible}
           compassVisible={compass.visible}
           showCrosshair={prefs.showCrosshair}
@@ -697,6 +698,17 @@ export const App: React.FC = () => {
             }))
           }
           onToggleAngleSnap={() => setPrefs((p) => ({ ...p, angleSnap: !p.angleSnap }))}
+          onTogglePointSnap={() =>
+            setPrefs((p) => {
+              const next = !p.pointSnap;
+              showToast(
+                next
+                  ? '已开启微吸附：尺子轻卡 0°/45°/90° 防歪，尺边/圆规/画线轻吸打点与交点'
+                  : '已关闭微吸附：完全无吸附自由摆尺与画图'
+              );
+              return { ...p, pointSnap: next };
+            })
+          }
           onToggleRuler={handleToggleRuler}
           onToggleCompass={handleToggleCompass}
           onToggleCrosshair={() => setPrefs((p) => ({ ...p, showCrosshair: !p.showCrosshair }))}
@@ -736,6 +748,7 @@ export const App: React.FC = () => {
             angleSnap={prefs.angleSnap}
             ruler={ruler}
             rulerAngleSnap={prefs.rulerAngleSnap}
+            pointSnap={prefs.pointSnap}
             compass={compass}
             showCrosshair={prefs.showCrosshair}
             paperStyle={prefs.paperStyle}

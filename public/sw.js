@@ -1,4 +1,4 @@
-const CACHE_NAME = 'mech-drawing-pwa-v3';
+const CACHE_NAME = 'mech-drawing-pwa-v4';
 const STATIC_ASSETS = ['./', './index.html', './manifest.json', './icon-192.svg', './icon-512.svg'];
 
 self.addEventListener('install', (event) => {

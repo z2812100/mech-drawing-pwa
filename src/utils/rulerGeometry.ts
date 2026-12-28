@@ -512,9 +512,9 @@ export function drawDraftingRuler(
     const hh = 34;
     const inset = 1.6 / zoom; // Keeps exact outer ruling edge completely clear for user's drawn line!
 
-    // Subtle internal center parallel sighting line
-    ctx.strokeStyle = 'rgba(15, 76, 129, 0.14)';
-    ctx.lineWidth = 0.7 / zoom;
+    // Subtle internal center parallel sighting line (turns crisp navy when gently squared to 0°/30°/45°/60°/90°)
+    ctx.strokeStyle = snappedDeg !== null ? 'rgba(15, 76, 129, 0.42)' : 'rgba(15, 76, 129, 0.14)';
+    ctx.lineWidth = (snappedDeg !== null ? 1.0 : 0.7) / zoom;
     ctx.beginPath();
     ctx.moveTo(startX, 0);
     ctx.lineTo(startX + 800, 0);

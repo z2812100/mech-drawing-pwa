@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -35,11 +36,17 @@ import {
   findNearestRulerEdge,
   getRulerWorldGeometry,
   hitTestRulerForHand,
-  projectPointOntoRulerEdge,
   RulerEdge,
   snapRulerAngle,
   WORLD_UNITS_PER_MM,
 } from '../utils/rulerGeometry';
+import {
+  collectSnapTargets,
+  findNearestSnapTarget,
+  snapPointAlongRulerEdge,
+  snapRulerToNearbyPoint,
+  SnapTarget,
+} from '../utils/snapGeometry';
 import {
   drawDraftingPaper,
   drawUserStroke,
@@ -76,6 +83,7 @@ interface DraftingCanvasProps {
   angleSnap: boolean;
   ruler: RulerState;
   rulerAngleSnap: boolean;
+  pointSnap: boolean;
   compass: CompassState;
   showCrosshair: boolean;
   paperStyle: PaperStyle;
@@ -154,6 +162,10 @@ function pointToSegmentDist(p: Point2D, a: Point2D, b: Point2D): number {
 function hitTestStroke(stroke: StrokeEntity, p: Point2D, tol: number): boolean {
   if (stroke.kind === 'eraser-pixel') return false;
   const effectiveTol = tol + stroke.width * 0.5;
+
+  if (stroke.kind === 'point' && stroke.points.length >= 1) {
+    return dist2(p, stroke.points[0]) <= Math.max(effectiveTol, tol + 4);
+  }
 
   if (stroke.kind === 'freehand') {
     if (stroke.points.length === 1) return dist2(p, stroke.points[0]) <= effectiveTol;
@@ -254,6 +266,7 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       angleSnap,
       ruler,
       rulerAngleSnap,
+      pointSnap,
       compass,
       showCrosshair,
       paperStyle,
@@ -268,9 +281,28 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       onZoomChange,
     } = props;
 
-    const effectiveRulerSnap = rulerAngleSnap && !examSimMode;
+    // Gentle tactile rotation detent even in Exam-Sim Mode when pointSnap is ON (prevents 1° glass wobble!),
+    // stronger snap in Assist Mode.
+    const rulerSnapThresholdDeg = examSimMode
+      ? pointSnap
+        ? 2.4
+        : 0
+      : rulerAngleSnap
+      ? 3.8
+      : pointSnap
+      ? 2.4
+      : 0;
+    const effectiveRulerSnap = rulerSnapThresholdDeg > 0;
     const effectiveLineAngleSnap = angleSnap && !examSimMode;
     const effectiveCrosshair = showCrosshair && !examSimMode;
+
+    const snapTargets = useMemo(
+      () => (pointSnap ? collectSnapTargets(strokes, vectorScene, compass) : []),
+      [pointSnap, strokes, vectorScene, compass]
+    );
+    const snapTargetsRef = useRef<SnapTarget[]>(snapTargets);
+    snapTargetsRef.current = snapTargets;
+    const snapIndicatorRef = useRef<Point2D | null>(null);
 
     const containerRef = useRef<HTMLDivElement>(null);
     const baseCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -777,10 +809,26 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       if (activeStrokeRef.current && activeStrokeRef.current.stroke.kind !== 'eraser-pixel') {
         const { stroke, snappedDeg, angleDeg, lockedRulerEdge, compassSweep } = activeStrokeRef.current;
 
-        // 5a. When drawing along the physical ruler: add a crisp translucent highlighter under-glow
-        //     between start p0 & current pencil tip p1 + sharp start/end scale-reading pointers
-        //     (zero digital numbers in exam-sim, pure visual clarity of where your line starts & ends!)
-        if (lockedRulerEdge && stroke.kind === 'line' && stroke.points.length >= 2) {
+        // 5a. Active Point Placement Preview (dedicated "打点" tool)
+        if (stroke.kind === 'point' && stroke.points.length >= 1) {
+          const p = stroke.points[0];
+          ctx.save();
+          if (lockedRulerEdge) {
+            const n = lockedRulerEdge.outwardNormal;
+            ctx.strokeStyle = '#DC2626';
+            ctx.lineWidth = 1.8 / cam.zoom;
+            ctx.beginPath();
+            ctx.moveTo(p.x - n.x * (10 / cam.zoom), p.y - n.y * (10 / cam.zoom));
+            ctx.lineTo(p.x + n.x * (10 / cam.zoom), p.y + n.y * (10 / cam.zoom));
+            ctx.stroke();
+          }
+          ctx.strokeStyle = 'rgba(220, 38, 38, 0.55)';
+          ctx.lineWidth = 1.6 / cam.zoom;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 7 / cam.zoom, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        } else if (lockedRulerEdge && stroke.kind === 'line' && stroke.points.length >= 2) {
           const [p0, p1] = stroke.points;
           const n = lockedRulerEdge.outwardNormal;
 
@@ -923,6 +971,20 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           Boolean(activeStrokeRef.current?.compassSweep),
           examSimMode
         );
+      }
+
+      // 6b. Subtle emerald precision snap indicator when ruler edge / pencil / point / compass catches a target
+      if (snapIndicatorRef.current) {
+        const sp = snapIndicatorRef.current;
+        ctx.save();
+        ctx.strokeStyle = '#059669';
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.18)';
+        ctx.lineWidth = 1.8 / cam.zoom;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, 6.5 / cam.zoom, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
       }
 
       // 7. Eraser cursor ring
@@ -1270,16 +1332,70 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       }
 
       // ----------------------------------------------------------------------
-      // BRANCH F: APPLE PENCIL DRAWING (PHYSICAL COMPASS SWEEP & RULER EDGE GLIDE)
+      // BRANCH F: APPLE PENCIL DRAWING (POINT MARKING, COMPASS SWEEP & RULER EDGE GLIDE)
       // ----------------------------------------------------------------------
       const style = getPresetStyle(linePreset, baseLineWidth, waveColor);
+      const snapTol = 10 / cameraRef.current.zoom;
+      snapIndicatorRef.current = null;
+
+      // F0: Dedicated Point Marking Tool ("打点") — works freely AND right along the ruler edge!
+      if (toolMode === 'point') {
+        let lockedEdge: RulerEdge | null = null;
+        let pt = worldPt;
+
+        if (rulerRef.current.visible) {
+          const edgeHit = findNearestRulerEdge(
+            rulerRef.current,
+            worldPt,
+            cameraRef.current.zoom,
+            isPen
+          );
+          if (edgeHit) {
+            lockedEdge = edgeHit.edge;
+            if (pointSnap) {
+              const s = snapPointAlongRulerEdge(edgeHit.edge, worldPt, snapTargetsRef.current, snapTol);
+              pt = s.point;
+              snapIndicatorRef.current = s.snappedTarget ? { x: s.snappedTarget.x, y: s.snappedTarget.y } : null;
+            } else {
+              pt = edgeHit.projectedPoint;
+            }
+          }
+        }
+
+        if (!lockedEdge && pointSnap) {
+          const near = findNearestSnapTarget(worldPt, snapTargetsRef.current, snapTol);
+          if (near) {
+            pt = { x: near.x, y: near.y };
+            snapIndicatorRef.current = pt;
+          }
+        }
+
+        const dotStroke: StrokeEntity = {
+          id: `pt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'point',
+          preset: linePreset,
+          color: style.color,
+          width: Math.max(2.2, style.width),
+          points: [pt],
+        };
+        activeStrokeRef.current = {
+          pointerId: e.pointerId,
+          pointerType: e.pointerType,
+          stroke: dotStroke,
+          snappedDeg: null,
+          angleDeg: 0,
+          lockedRulerEdge: lockedEdge,
+          compassSweep: null,
+        };
+        redrawOverlay();
+        return;
+      }
 
       // F1: Check Physical Compass/Divider sweep first (when compass is open & not wave line)
       if (compassRef.current.visible && linePreset !== 'wave') {
         const compHit = hitTestCompassForPen(compassRef.current, worldPt, cameraRef.current.zoom);
         if (compHit) {
           const c = compassRef.current;
-          // Rotate compass pencil leg directly under Apple Pencil start point
           compassRef.current = {
             ...c,
             legAngleDeg: (compHit.startAngleRad * 180) / Math.PI,
@@ -1314,7 +1430,7 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         }
       }
 
-      // F2: Check Physical Ruler / Set-Square edge glide
+      // F2: Check Physical Ruler / Set-Square edge glide (tap commits a dot; drag draws a crisp line!)
       const canUseRulerEdge =
         rulerRef.current.visible &&
         (toolMode === 'freehand' || toolMode === 'line') &&
@@ -1328,13 +1444,19 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           isPen
         );
         if (edgeHit) {
+          let startPt = edgeHit.projectedPoint;
+          if (pointSnap) {
+            const s = snapPointAlongRulerEdge(edgeHit.edge, worldPt, snapTargetsRef.current, snapTol);
+            startPt = s.point;
+            snapIndicatorRef.current = s.snappedTarget ? { x: s.snappedTarget.x, y: s.snappedTarget.y } : null;
+          }
           const guidedStroke: StrokeEntity = {
             id: `stk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             kind: 'line',
             preset: linePreset,
             color: style.color,
             width: style.width,
-            points: [edgeHit.projectedPoint, edgeHit.projectedPoint],
+            points: [startPt, startPt],
           };
           activeStrokeRef.current = {
             pointerId: e.pointerId,
@@ -1349,19 +1471,27 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           return;
         }
 
-        // Physical acrylic shield for solid ruler plastic
         if (isPen) {
           const geom = getRulerWorldGeometry(rulerRef.current);
           const inOuter = pointInPolygon2D(worldPt, geom.outerPoly);
           const inCutout = geom.innerCutout ? pointInPolygon2D(worldPt, geom.innerCutout) : false;
           if (inOuter && !inCutout) {
-            showBriefHint('笔尖落在尺身内：请贴着尺边画线，尺子仅能用手指移转');
+            showBriefHint('笔尖落在尺身内：请贴着尺边画线或轻点打点，尺子仅能用手指移转');
             return;
           }
         }
       }
 
-      // F3: Standard freehand / assist-mode geometric tool
+      // F3: Standard freehand / assist-mode geometric tool (with gentle start-point micro-snap!)
+      let startPt = worldPt;
+      if (pointSnap && linePreset !== 'wave') {
+        const near = findNearestSnapTarget(worldPt, snapTargetsRef.current, 9 / cameraRef.current.zoom);
+        if (near) {
+          startPt = { x: near.x, y: near.y };
+          snapIndicatorRef.current = startPt;
+        }
+      }
+
       const kind =
         toolMode === 'line'
           ? 'line'
@@ -1375,7 +1505,7 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         preset: linePreset,
         color: style.color,
         width: style.width,
-        points: kind === 'freehand' ? [worldPt] : [worldPt, worldPt],
+        points: kind === 'freehand' ? [startPt] : [startPt, startPt],
       };
 
       activeStrokeRef.current = {
@@ -1403,27 +1533,45 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         hoverWorldRef.current = worldPt;
       }
 
-      // 1. Active Physical Compass Hand Gesture (pinned steady while Pencil sweeps an arc!)
+      // 1. Active Physical Compass Hand Gesture (with gentle point micro-snap on needle & tip!)
       if (!isPen && compassGestureRef.current && compassGestureRef.current.pointerId === e.pointerId) {
         if (activeStrokeRef.current?.compassSweep) return;
         const cg = compassGestureRef.current;
         const dx = worldPt.x - cg.startWorld.x;
         const dy = worldPt.y - cg.startWorld.y;
+        const snapTol = 9.5 / cameraRef.current.zoom;
+        snapIndicatorRef.current = null;
 
         if (cg.part === 'handle' || cg.part === 'needle') {
-          // Rigidly carry / position compass preserving exact span (宽相等!)
+          let nextCx = cg.startCompass.cx + dx;
+          let nextCy = cg.startCompass.cy + dy;
+          if (pointSnap) {
+            const near = findNearestSnapTarget({ x: nextCx, y: nextCy }, snapTargetsRef.current, snapTol);
+            if (near) {
+              nextCx = near.x;
+              nextCy = near.y;
+              snapIndicatorRef.current = { x: near.x, y: near.y };
+            }
+          }
           compassRef.current = {
             ...cg.startCompass,
-            cx: cg.startCompass.cx + dx,
-            cy: cg.startCompass.cy + dy,
+            cx: nextCx,
+            cy: nextCy,
           };
         } else {
-          // Adjust pencil foot span (unless lock nut is engaged!)
-          const newAngDeg = (Math.atan2(worldPt.y - cg.startCompass.cy, worldPt.x - cg.startCompass.cx) * 180) / Math.PI;
+          let targetPt = worldPt;
+          if (pointSnap && !cg.startCompass.radiusLocked) {
+            const near = findNearestSnapTarget(worldPt, snapTargetsRef.current, snapTol);
+            if (near) {
+              targetPt = { x: near.x, y: near.y };
+              snapIndicatorRef.current = targetPt;
+            }
+          }
+          const newAngDeg = (Math.atan2(targetPt.y - cg.startCompass.cy, targetPt.x - cg.startCompass.cx) * 180) / Math.PI;
           if (cg.startCompass.radiusLocked) {
             compassRef.current = { ...cg.startCompass, legAngleDeg: newAngDeg };
           } else {
-            const rawR = Math.hypot(worldPt.x - cg.startCompass.cx, worldPt.y - cg.startCompass.cy);
+            const rawR = Math.hypot(targetPt.x - cg.startCompass.cx, targetPt.y - cg.startCompass.cy);
             const clampedR = Math.max(MIN_COMPASS_RADIUS, Math.min(MAX_COMPASS_RADIUS, rawR));
             compassRef.current = {
               ...cg.startCompass,
@@ -1436,15 +1584,24 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         return;
       }
 
-      // 2. Active Physical Ruler Hand Gesture (auto-pins steady while Pencil draws along edge!)
+      // 2. Active Physical Ruler Hand Gesture (gentle rotation detent + gentle edge-kiss snap to marked points!)
       if (!isPen && rulerGestureRef.current) {
         if (activeStrokeRef.current?.lockedRulerEdge) return;
         const rg = rulerGestureRef.current;
+        snapIndicatorRef.current = null;
 
         if (rg.mode === 'drag' && rg.pointerId === e.pointerId) {
           const dx = worldPt.x - rg.startWorld.x;
           const dy = worldPt.y - rg.startWorld.y;
-          rulerRef.current = constrainRulerSlideAlongRail(rg.startRuler, dx, dy);
+          let nextRuler = constrainRulerSlideAlongRail(rg.startRuler, dx, dy);
+          if (pointSnap) {
+            const kissed = snapRulerToNearbyPoint(nextRuler, snapTargetsRef.current, 6.5 / cameraRef.current.zoom);
+            nextRuler = kissed.ruler;
+            if (kissed.kissedTarget) {
+              snapIndicatorRef.current = { x: kissed.kissedTarget.x, y: kissed.kissedTarget.y };
+            }
+          }
+          rulerRef.current = nextRuler;
           redrawOverlay();
           return;
         }
@@ -1452,7 +1609,7 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           const curR = rulerRef.current;
           const curAngle = (Math.atan2(worldPt.y - curR.y, worldPt.x - curR.x) * 180) / Math.PI;
           const rawDeg = rg.startRulerAngleDeg + (curAngle - rg.startPointerAngleDeg);
-          const snapped = snapRulerAngle(rawDeg, effectiveRulerSnap);
+          const snapped = snapRulerAngle(rawDeg, effectiveRulerSnap, rulerSnapThresholdDeg);
           rulerSnappedDegRef.current = snapped.snappedDeg;
           rulerRef.current = { ...curR, angleDeg: snapped.angleDeg };
           redrawOverlay();
@@ -1467,17 +1624,24 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
             const curMid = { x: (wA.x + wB.x) / 2, y: (wA.y + wB.y) / 2 };
 
             if (rg.startRuler.railLocked) {
-              // Locked against backing rail -> even 2 fingers only push smoothly along the rail!
               const dx = curMid.x - rg.startMidWorld.x;
               const dy = curMid.y - rg.startMidWorld.y;
-              rulerRef.current = constrainRulerSlideAlongRail(rg.startRuler, dx, dy);
+              let nextRuler = constrainRulerSlideAlongRail(rg.startRuler, dx, dy);
+              if (pointSnap) {
+                const kissed = snapRulerToNearbyPoint(nextRuler, snapTargetsRef.current, 6.5 / cameraRef.current.zoom);
+                nextRuler = kissed.ruler;
+                if (kissed.kissedTarget) {
+                  snapIndicatorRef.current = { x: kissed.kissedTarget.x, y: kissed.kissedTarget.y };
+                }
+              }
+              rulerRef.current = nextRuler;
               redrawOverlay();
               return;
             }
 
             const curVecAngleDeg = (Math.atan2(wB.y - wA.y, wB.x - wA.x) * 180) / Math.PI;
             const rawAngle = rg.startRuler.angleDeg + (curVecAngleDeg - rg.startVecAngleDeg);
-            const snapped = snapRulerAngle(rawAngle, effectiveRulerSnap);
+            const snapped = snapRulerAngle(rawAngle, effectiveRulerSnap, rulerSnapThresholdDeg);
             rulerSnappedDegRef.current = snapped.snappedDeg;
 
             const deltaRad = ((snapped.angleDeg - rg.startRuler.angleDeg) * Math.PI) / 180;
@@ -1584,6 +1748,32 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         const active = activeStrokeRef.current;
         const st = active.stroke;
 
+        // 7a0. Active Point Tool ("打点") — smooth slide to dial in exact mm tick before lifting!
+        if (st.kind === 'point') {
+          const snapTol = 10 / cameraRef.current.zoom;
+          snapIndicatorRef.current = null;
+          if (active.lockedRulerEdge) {
+            const proj = snapPointAlongRulerEdge(
+              active.lockedRulerEdge,
+              worldPt,
+              pointSnap ? snapTargetsRef.current : [],
+              snapTol
+            );
+            st.points[0] = proj.point;
+            snapIndicatorRef.current = proj.snappedTarget
+              ? { x: proj.snappedTarget.x, y: proj.snappedTarget.y }
+              : null;
+          } else if (pointSnap) {
+            const near = findNearestSnapTarget(worldPt, snapTargetsRef.current, snapTol);
+            st.points[0] = near ? { x: near.x, y: near.y } : worldPt;
+            snapIndicatorRef.current = near ? { x: near.x, y: near.y } : null;
+          } else {
+            st.points[0] = worldPt;
+          }
+          redrawOverlay();
+          return;
+        }
+
         // 7a. Physical Compass Sweep (tracks continuous CW or CCW angle & upgrades full turn to circle!)
         if (active.compassSweep) {
           const c = compassRef.current;
@@ -1620,10 +1810,18 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           return;
         }
 
-        // 7b. Physical Ruler Edge Glide
+        // 7b. Physical Ruler Edge Glide (with gentle endpoint snap to marked dots/intersections on edge!)
         if (active.lockedRulerEdge) {
-          const proj = projectPointOntoRulerEdge(active.lockedRulerEdge, worldPt);
+          const proj = snapPointAlongRulerEdge(
+            active.lockedRulerEdge,
+            worldPt,
+            pointSnap ? snapTargetsRef.current : [],
+            10 / cameraRef.current.zoom
+          );
           st.points[1] = proj.point;
+          snapIndicatorRef.current = proj.snappedTarget
+            ? { x: proj.snappedTarget.x, y: proj.snappedTarget.y }
+            : null;
           redrawOverlay();
           return;
         }
@@ -1640,7 +1838,20 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
             }
           }
         } else if (st.kind === 'line') {
-          const snapped = snapLineEndpoint(st.points[0], worldPt, effectiveLineAngleSnap);
+          let endPt = worldPt;
+          snapIndicatorRef.current = null;
+          if (pointSnap) {
+            const near = findNearestSnapTarget(worldPt, snapTargetsRef.current, 10 / cameraRef.current.zoom);
+            if (near) {
+              endPt = { x: near.x, y: near.y };
+              snapIndicatorRef.current = endPt;
+              st.points[1] = endPt;
+              active.snappedDeg = null;
+              redrawOverlay();
+              return;
+            }
+          }
+          const snapped = snapLineEndpoint(st.points[0], endPt, effectiveLineAngleSnap);
           st.points[1] = snapped.point;
           active.snappedDeg = snapped.snappedDeg;
           active.angleDeg = snapped.angleDeg;
@@ -1660,7 +1871,11 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         toolMode === 'eraser-pixel' ||
         toolMode === 'eraser-stroke';
 
-      if (rulerRef.current.visible && (toolMode === 'freehand' || toolMode === 'line') && linePreset !== 'wave') {
+      if (
+        rulerRef.current.visible &&
+        (toolMode === 'freehand' || toolMode === 'line' || toolMode === 'point') &&
+        linePreset !== 'wave'
+      ) {
         const hit = findNearestRulerEdge(rulerRef.current, worldPt, cameraRef.current.zoom, isPen);
         const nextIdx = hit ? hit.edge.index : null;
         if (nextIdx !== hoverRulerEdgeIdxRef.current) {
@@ -1679,6 +1894,7 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
 
     const finishPointer = (e: React.PointerEvent<HTMLDivElement>) => {
       handPointersRef.current.delete(e.pointerId);
+      snapIndicatorRef.current = null;
 
       // End Compass hand gesture
       if (compassGestureRef.current && compassGestureRef.current.pointerId === e.pointerId) {
@@ -1804,7 +2020,17 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           return;
         }
 
-        if (finished.kind === 'line' && dist2(finished.points[0], finished.points[1]) < 2) {
+        // Tap-to-dot along ruler! If user simply tapped on the ruler edge (without dragging a line),
+        // convert it into a crisp precision drafting point right on the ruler scale instead of discarding!
+        if (finished.kind === 'line' && dist2(finished.points[0], finished.points[1]) < 3.5 / cameraRef.current.zoom) {
+          if (wasLockedToRuler) {
+            onCommitStroke({
+              ...finished,
+              kind: 'point',
+              width: Math.max(2.2, finished.width),
+              points: [finished.points[0]],
+            });
+          }
           redrawOverlay();
           return;
         }
