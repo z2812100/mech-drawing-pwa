@@ -490,134 +490,140 @@ export function drawDraftingRuler(
     ctx.closePath();
   }
 
-  ctx.shadowColor = 'rgba(15, 23, 42, 0.16)';
-  ctx.shadowBlur = 12 / zoom;
-  ctx.shadowOffsetY = 3 / zoom;
-  ctx.fillStyle = 'rgba(241, 245, 249, 0.72)';
+  ctx.shadowColor = 'rgba(15, 23, 42, 0.12)';
+  ctx.shadowBlur = 10 / zoom;
+  ctx.shadowOffsetY = 2 / zoom;
+  ctx.fillStyle = 'rgba(248, 250, 252, 0.56)';
   ctx.fill('evenodd');
   ctx.shadowColor = 'transparent';
 
-  ctx.strokeStyle = 'rgba(51, 65, 85, 0.85)';
-  ctx.lineWidth = 1.4 / zoom;
+  // Clip strictly INSIDE the acrylic ruler polygon so borders & ticks NEVER cover drawn ink outside the edge!
+  ctx.save();
+  ctx.clip('evenodd');
+
+  // Subtle translucent inner acrylic rim (half-width sits strictly inside, zero bleed onto ink!)
+  ctx.strokeStyle = 'rgba(100, 116, 139, 0.52)';
+  ctx.lineWidth = 1.6 / zoom;
   ctx.stroke();
 
-  // 2. Authentic Physical Millimeter Graduations (True 0-based cm/mm scale!)
+  // 2. Authentic Physical Millimeter Graduations (Inset cleanly inside edge so ruling line stays 100% unobstructed!)
   if (ruler.shape === 'straightedge') {
     const startX = -400; // 0 cm mark (12px physical bevel from left edge)
     const hh = 34;
+    const inset = 1.6 / zoom; // Keeps exact outer ruling edge completely clear for user's drawn line!
 
-    // Subtle internal 2mm / center parallel sighting line (just like real transparent acrylic parallel rulers)
-    ctx.strokeStyle = 'rgba(15, 76, 129, 0.16)';
-    ctx.lineWidth = 0.75 / zoom;
+    // Subtle internal center parallel sighting line
+    ctx.strokeStyle = 'rgba(15, 76, 129, 0.14)';
+    ctx.lineWidth = 0.7 / zoom;
     ctx.beginPath();
     ctx.moveTo(startX, 0);
     ctx.lineTo(startX + 800, 0);
     ctx.stroke();
 
     // Fine 1mm, medium 5mm, long 10mm (1cm) ticks along TOP edge (0..20 cm) & BOTTOM edge (0..20 cm)
-    ctx.strokeStyle = 'rgba(15, 23, 42, 0.84)';
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.78)';
     ctx.lineWidth = 0.85 / zoom;
     ctx.beginPath();
     for (let mm = 0; mm <= 200; mm++) {
       const x = startX + mm * WORLD_UNITS_PER_MM;
       const is10 = mm % 10 === 0;
       const is5 = mm % 5 === 0;
-      const tickLen = is10 ? 13 : is5 ? 8.5 : 4.8;
-      // Top bevel edge
-      ctx.moveTo(x, -hh);
-      ctx.lineTo(x, -hh + tickLen);
-      // Bottom bevel edge
-      ctx.moveTo(x, hh);
-      ctx.lineTo(x, hh - tickLen);
+      const tickLen = is10 ? 12.5 : is5 ? 8.2 : 4.5;
+      // Top bevel edge (starts inset inward from outer edge!)
+      ctx.moveTo(x, -hh + inset);
+      ctx.lineTo(x, -hh + inset + tickLen);
+      // Bottom bevel edge (starts inset inward from outer edge!)
+      ctx.moveTo(x, hh - inset);
+      ctx.lineTo(x, hh - inset - tickLen);
     }
     ctx.stroke();
 
     // Accentuate 0 cm origin tick slightly for instant eye alignment
-    ctx.strokeStyle = 'rgba(220, 38, 38, 0.75)';
-    ctx.lineWidth = 1.25 / zoom;
+    ctx.strokeStyle = 'rgba(220, 38, 38, 0.78)';
+    ctx.lineWidth = 1.2 / zoom;
     ctx.beginPath();
-    ctx.moveTo(startX, -hh);
-    ctx.lineTo(startX, -hh + 15);
-    ctx.moveTo(startX, hh);
-    ctx.lineTo(startX, hh - 15);
+    ctx.moveTo(startX, -hh + inset);
+    ctx.lineTo(startX, -hh + inset + 14.5);
+    ctx.moveTo(startX, hh - inset);
+    ctx.lineTo(startX, hh - inset - 14.5);
     ctx.stroke();
 
-    // Crisp centimeter numerals 0..20 (scaled cleanly for Retina readability)
+    // Crisp centimeter numerals 0..20
     const numSize = Math.max(9.5, Math.min(11.5, 10.5 / Math.sqrt(zoom)));
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
     ctx.font = `700 ${numSize}px "SF Mono", ui-monospace, monospace`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     for (let cm = 0; cm <= 20; cm++) {
       const x = startX + cm * 40;
-      ctx.fillText(String(cm), x, -hh + 14.5);
+      ctx.fillText(String(cm), x, -hh + 15.5);
     }
     ctx.font = `600 ${Math.max(8, numSize - 2)}px -apple-system, BlinkMacSystemFont, sans-serif`;
     ctx.fillStyle = 'rgba(100, 116, 139, 0.9)';
     ctx.textAlign = 'left';
-    ctx.fillText('cm', startX + 10, -hh + 15.5);
+    ctx.fillText('cm', startX + 10, -hh + 16.5);
   } else {
-    // Set-Squares: true 0-at-90°-corner millimeter scale on BOTH perpendicular legs!
+    // Set-Squares: true 0-at-90°-corner millimeter scale inset cleanly inside the acrylic legs!
     const [v0, v1, v2] = spec.outer;
     const botMm = Math.round((v1.x - v0.x) / WORLD_UNITS_PER_MM);
     const leftMm = Math.round((v0.y - v2.y) / WORLD_UNITS_PER_MM);
+    const inset = 1.6 / zoom;
 
-    ctx.strokeStyle = 'rgba(15, 23, 42, 0.82)';
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.78)';
     ctx.lineWidth = 0.85 / zoom;
     ctx.beginPath();
-    // Bottom leg ticks (0 at 90° corner v0 -> right)
     for (let mm = 0; mm <= botMm - 4; mm++) {
       const x = v0.x + mm * WORLD_UNITS_PER_MM;
-      const tick = mm % 10 === 0 ? 12.5 : mm % 5 === 0 ? 8 : 4.5;
-      ctx.moveTo(x, v0.y);
-      ctx.lineTo(x, v0.y - tick);
+      const tick = mm % 10 === 0 ? 12 : mm % 5 === 0 ? 7.8 : 4.2;
+      ctx.moveTo(x, v0.y - inset);
+      ctx.lineTo(x, v0.y - inset - tick);
     }
-    // Left leg ticks (0 at 90° corner v0 -> up)
     for (let mm = 0; mm <= leftMm - 4; mm++) {
       const y = v0.y - mm * WORLD_UNITS_PER_MM;
-      const tick = mm % 10 === 0 ? 12.5 : mm % 5 === 0 ? 8 : 4.5;
-      ctx.moveTo(v0.x, y);
-      ctx.lineTo(v0.x + tick, y);
+      const tick = mm % 10 === 0 ? 12 : mm % 5 === 0 ? 7.8 : 4.2;
+      ctx.moveTo(v0.x + inset, y);
+      ctx.lineTo(v0.x + inset + tick, y);
     }
     ctx.stroke();
 
-    // Centimeter numerals along bottom and left legs
     const numSize = Math.max(9, Math.min(11, 10 / Math.sqrt(zoom)));
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
     ctx.font = `700 ${numSize}px "SF Mono", ui-monospace, monospace`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
     for (let cm = 1; cm * 10 <= botMm - 6; cm++) {
-      ctx.fillText(String(cm), v0.x + cm * 40, v0.y - 14);
+      ctx.fillText(String(cm), v0.x + cm * 40, v0.y - 15);
     }
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     for (let cm = 1; cm * 10 <= leftMm - 6; cm++) {
-      ctx.fillText(String(cm), v0.x + 15, v0.y - cm * 40);
+      ctx.fillText(String(cm), v0.x + 16, v0.y - cm * 40);
     }
 
-    // Subtle molded angle stamps inside the acrylic corners
     ctx.fillStyle = 'rgba(15, 76, 129, 0.72)';
     ctx.font = `700 11px -apple-system, BlinkMacSystemFont, sans-serif`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'alphabetic';
-    ctx.fillText('0', v0.x + 6, v0.y - 14);
+    ctx.fillText('0', v0.x + 6, v0.y - 15);
     ctx.fillText(ruler.shape === 'triangle-45' ? '45°' : '60°', v1.x - 46, v1.y - 16);
     ctx.fillText(ruler.shape === 'triangle-45' ? '45°' : '30°', v2.x + 12, v2.y + 44);
   }
 
+  ctx.restore(); // end inner acrylic clip
   ctx.restore();
 
-  // 3. Highlight active guiding edge when Apple Pencil hovers near or rides along it
+  // 3. Soft INNER-ONLY edge bevel tint when Apple Pencil is near/drawing along an edge.
+  //    NEVER covers the ruling line itself so drawn ink stays 100% sharp and readable!
   if (activeEdgeIndex !== null && geom.edges[activeEdgeIndex]) {
     const edge = geom.edges[activeEdgeIndex];
+    const inShift = 3.5 / zoom;
     ctx.save();
-    ctx.strokeStyle = '#0F4C81';
-    ctx.lineWidth = 3.0 / zoom;
-    ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(14, 165, 233, 0.22)';
+    ctx.lineWidth = 5.5 / zoom;
+    ctx.lineCap = 'butt';
     ctx.beginPath();
-    ctx.moveTo(edge.p1.x, edge.p1.y);
-    ctx.lineTo(edge.p2.x, edge.p2.y);
+    ctx.moveTo(edge.p1.x - edge.outwardNormal.x * inShift, edge.p1.y - edge.outwardNormal.y * inShift);
+    ctx.lineTo(edge.p2.x - edge.outwardNormal.x * inShift, edge.p2.y - edge.outwardNormal.y * inShift);
     ctx.stroke();
     ctx.restore();
   }

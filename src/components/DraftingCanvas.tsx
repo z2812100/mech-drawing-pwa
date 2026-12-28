@@ -773,9 +773,76 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         );
       }
 
-      // 5. Active drawing stroke preview (drawn crisp along ruler edge or compass arc)
+      // 5. Active drawing stroke preview (with crystal-clear live visibility along ruler & compass!)
       if (activeStrokeRef.current && activeStrokeRef.current.stroke.kind !== 'eraser-pixel') {
-        const { stroke, snappedDeg, angleDeg, lockedRulerEdge } = activeStrokeRef.current;
+        const { stroke, snappedDeg, angleDeg, lockedRulerEdge, compassSweep } = activeStrokeRef.current;
+
+        // 5a. When drawing along the physical ruler: add a crisp translucent highlighter under-glow
+        //     between start p0 & current pencil tip p1 + sharp start/end scale-reading pointers
+        //     (zero digital numbers in exam-sim, pure visual clarity of where your line starts & ends!)
+        if (lockedRulerEdge && stroke.kind === 'line' && stroke.points.length >= 2) {
+          const [p0, p1] = stroke.points;
+          const n = lockedRulerEdge.outwardNormal;
+
+          ctx.save();
+          // Soft warm highlighter ribbon behind ONLY the drawn segment [p0 -> p1]
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.36)';
+          ctx.lineWidth = stroke.width + 6 / cam.zoom;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.lineTo(p1.x, p1.y);
+          ctx.stroke();
+
+          // Start point (p0) precision bracket: short blue tick pointing into scale & outward
+          ctx.strokeStyle = '#0F4C81';
+          ctx.lineWidth = 1.6 / cam.zoom;
+          ctx.beginPath();
+          ctx.moveTo(p0.x - n.x * (6 / cam.zoom), p0.y - n.y * (6 / cam.zoom));
+          ctx.lineTo(p0.x + n.x * (7 / cam.zoom), p0.y + n.y * (7 / cam.zoom));
+          ctx.stroke();
+          ctx.fillStyle = '#0F4C81';
+          ctx.beginPath();
+          ctx.arc(p0.x, p0.y, 2.8 / cam.zoom, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Current pencil tip (p1) precision sighting needle: crimson pointer aiming straight at the ruler mm tick!
+          ctx.strokeStyle = '#DC2626';
+          ctx.lineWidth = 1.8 / cam.zoom;
+          ctx.beginPath();
+          ctx.moveTo(p1.x - n.x * (9 / cam.zoom), p1.y - n.y * (9 / cam.zoom));
+          ctx.lineTo(p1.x + n.x * (9 / cam.zoom), p1.y + n.y * (9 / cam.zoom));
+          ctx.stroke();
+          ctx.fillStyle = '#DC2626';
+          ctx.beginPath();
+          ctx.arc(p1.x, p1.y, 3.4 / cam.zoom, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        } else if (compassSweep && (stroke.kind === 'arc' || stroke.kind === 'circle') && stroke.radius) {
+          // Soft warm under-glow while sweeping a compass arc so thin 2H arcs are unmistakably visible!
+          const c = stroke.points[0];
+          ctx.save();
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.32)';
+          ctx.lineWidth = stroke.width + 5 / cam.zoom;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          if (stroke.kind === 'circle') {
+            ctx.arc(c.x, c.y, stroke.radius, 0, Math.PI * 2);
+          } else {
+            ctx.arc(
+              c.x,
+              c.y,
+              stroke.radius,
+              stroke.startAngle ?? 0,
+              stroke.endAngle ?? 0,
+              Boolean(stroke.counterclockwise)
+            );
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Draw actual crisp GB stroke on top of the under-glow
         drawUserStroke(ctx, stroke);
 
         // Digital length/angle HUD pills ONLY in Assist Mode (never in Exam-Sim Mode — read real ruler ticks!)
