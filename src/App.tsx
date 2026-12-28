@@ -1,0 +1,962 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, ImagePlus } from 'lucide-react';
+import { BUILTIN_PROBLEMS } from './data/builtinProblems';
+import { EXAM_CATEGORIES } from './data/examCategories';
+import { getVectorScene, WORLD_HEIGHT, WORLD_WIDTH } from './geometry/scenes';
+import {
+  buildBackupPayload,
+  deleteUserProblem,
+  getImageRecord,
+  getWorkspace,
+  listUserProblems,
+  loadHtmlImageFromBlob,
+  restoreBackupPayload,
+  saveUserProblem,
+  saveWorkspace,
+} from './storage/db';
+import { loadPreferences, savePreferences } from './storage/preferences';
+import {
+  AppPreferences,
+  BackupPayload,
+  CompassState,
+  ExamCategoryId,
+  ImageAlignment,
+  LayerConfig,
+  LinePresetId,
+  MaskRect,
+  MasteryStatus,
+  ProblemRecord,
+  Q3Variant,
+  RulerShape,
+  RulerState,
+  StrokeEntity,
+  ToolMode,
+} from './types';
+import { exportCompositePng } from './utils/exportImage';
+import { lockBackingRailForRuler } from './utils/rulerGeometry';
+import { AnimationPlayer } from './components/AnimationPlayer';
+import { CheatsheetDrawer } from './components/CheatsheetDrawer';
+import { DraftingCanvas, DraftingCanvasHandle } from './components/DraftingCanvas';
+import { DrawingPalette } from './components/DrawingPalette';
+import { ImageImportModal } from './components/ImageImportModal';
+import { LayerPanel } from './components/LayerPanel';
+import { RulerToolbar } from './components/RulerToolbar';
+import { Sidebar } from './components/Sidebar';
+import { TopToolbar } from './components/TopToolbar';
+
+const MAX_HISTORY = 100;
+const PLAYBACK_SPEEDS = [0.5, 1, 1.5, 2];
+
+function makeBlankFallbackProblem(categoryId: ExamCategoryId): ProblemRecord {
+  const cat = EXAM_CATEGORIES.find((c) => c.id === categoryId)!;
+  return {
+    id: `blank-sheet-${categoryId}`,
+    categoryId,
+    title: `${cat.shortName} · 空白绘图练习纸（可随时导入真题图）`,
+    sourcePage: cat.textbookRef,
+    mode: 'blank-sheet',
+    isBuiltin: true,
+    worldWidth: WORLD_WIDTH,
+    worldHeight: WORLD_HEIGHT,
+    answerAlignment: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0 },
+    createdAt: 0,
+    updatedAt: 0,
+  };
+}
+
+export const App: React.FC = () => {
+  const [prefs, setPrefs] = useState<AppPreferences>(() => loadPreferences());
+  const [userProblems, setUserProblems] = useState<ProblemRecord[]>([]);
+  const [selectedCategoryId, setSelectedCategoryId] = useState<ExamCategoryId>('q1');
+  const [activeProblemId, setActiveProblemId] = useState<string>(BUILTIN_PROBLEMS[0].id);
+
+  // UI panels (Sidebar default closed to maximize iPad drafting canvas!)
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [cheatsheetOpen, setCheatsheetOpen] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importDefaultCat, setImportDefaultCat] = useState<ExamCategoryId>('q4');
+  const [focusMode, setFocusMode] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Drafting tools & zoom
+  const [toolMode, setToolMode] = useState<ToolMode>('freehand');
+  const [linePreset, setLinePreset] = useState<LinePresetId>('thick-solid');
+  const [zoom, setZoom] = useState(1);
+  const [ruler, setRuler] = useState<RulerState>({
+    visible: false,
+    shape: 'straightedge',
+    x: WORLD_WIDTH / 2,
+    y: WORLD_HEIGHT / 2,
+    angleDeg: 0,
+    railLocked: false,
+    railEdgeIndex: 0,
+    railOriginX: WORLD_WIDTH / 2,
+    railOriginY: WORLD_HEIGHT / 2,
+    railSlideAngleDeg: 90,
+  });
+  const [compass, setCompass] = useState<CompassState>({
+    visible: false,
+    cx: WORLD_WIDTH / 2 - 40,
+    cy: WORLD_HEIGHT / 2,
+    radius: 100, // 25 mm initial span
+    legAngleDeg: 0,
+    radiusLocked: false,
+  });
+
+  // Active problem strokes, masks, undo/redo history
+  const [strokes, setStrokes] = useState<StrokeEntity[]>([]);
+  const [masks, setMasks] = useState<MaskRect[]>([]);
+  const [undoStack, setUndoStack] = useState<StrokeEntity[][]>([]);
+  const [redoStack, setRedoStack] = useState<StrokeEntity[][]>([]);
+
+  // Loaded HTMLImageElements for Mode B
+  const [baseImage, setBaseImage] = useState<HTMLImageElement | null>(null);
+  const [answerImage, setAnswerImage] = useState<HTMLImageElement | null>(null);
+
+  // Layer overlay & alignment state
+  const [layerConfig, setLayerConfig] = useState<LayerConfig>({
+    showBase: true,
+    baseOpacity: 1,
+    showUser: true,
+    userOpacity: 1,
+    showAnswer: false,
+    answerOpacity: 0,
+    showMasks: true,
+  });
+  const [holdCompareActive, setHoldCompareActive] = useState(false);
+  const [alignmentMode, setAlignmentMode] = useState(false);
+
+  // Mode A Animation player state
+  const [q3Variant, setQ3Variant] = useState<Q3Variant>('solid-solid');
+  const [activeStepIndex, setActiveStepIndex] = useState<number>(-1);
+  const [stepProgress, setStepProgress] = useState<number>(1);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
+
+  const canvasRef = useRef<DraftingCanvasHandle>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const animStateRef = useRef({ stepIndex: -1, progress: 1 });
+  animStateRef.current.stepIndex = activeStepIndex;
+  animStateRef.current.progress = stepProgress;
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
+  }, []);
+
+  // Persist localStorage preferences
+  useEffect(() => {
+    savePreferences(prefs);
+  }, [prefs]);
+
+  // Initial load of user problems from IndexedDB
+  useEffect(() => {
+    listUserProblems()
+      .then((list) => setUserProblems(list))
+      .catch((err) => console.error('IndexedDB load failed:', err));
+  }, []);
+
+  const allProblems = useMemo(() => {
+    return [...BUILTIN_PROBLEMS, ...userProblems];
+  }, [userProblems]);
+
+  const activeProblem: ProblemRecord = useMemo(() => {
+    const found = allProblems.find((p) => p.id === activeProblemId);
+    if (found) return found;
+    return makeBlankFallbackProblem(selectedCategoryId);
+  }, [allProblems, activeProblemId, selectedCategoryId]);
+
+  const activeCategory = useMemo(() => {
+    return (
+      EXAM_CATEGORIES.find((c) => c.id === activeProblem.categoryId) ||
+      EXAM_CATEGORIES[0]
+    );
+  }, [activeProblem.categoryId]);
+
+  const vectorScene = useMemo(() => {
+    if (activeProblem.mode !== 'vector' || !activeProblem.vectorSceneId) return null;
+    return getVectorScene(activeProblem.vectorSceneId, q3Variant);
+  }, [activeProblem.mode, activeProblem.vectorSceneId, q3Variant]);
+
+  // Load workspace strokes, masks, and Mode B images when active problem changes
+  useEffect(() => {
+    let cancelled = false;
+    setUndoStack([]);
+    setRedoStack([]);
+    setAlignmentMode(false);
+    setHoldCompareActive(false);
+    setIsPlaying(false);
+    setActiveStepIndex(-1);
+    setStepProgress(1);
+    setLayerConfig({
+      showBase: true,
+      baseOpacity: 1,
+      showUser: true,
+      userOpacity: 1,
+      showAnswer: false,
+      answerOpacity: 0,
+      showMasks: true,
+    });
+
+    getWorkspace(activeProblem.id)
+      .then((ws) => {
+        if (cancelled) return;
+        setStrokes(ws?.strokes || []);
+        setMasks(ws?.masks || []);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setStrokes([]);
+          setMasks([]);
+        }
+      });
+
+    if (activeProblem.mode === 'image') {
+      setBaseImage(null);
+      setAnswerImage(null);
+      (async () => {
+        try {
+          if (activeProblem.baseImageKey) {
+            const rec = await getImageRecord(activeProblem.baseImageKey);
+            if (rec && !cancelled) {
+              const img = await loadHtmlImageFromBlob(rec.blob);
+              if (!cancelled) setBaseImage(img);
+            }
+          }
+          if (activeProblem.answerImageKey) {
+            const rec = await getImageRecord(activeProblem.answerImageKey);
+            if (rec && !cancelled) {
+              const img = await loadHtmlImageFromBlob(rec.blob);
+              if (!cancelled) setAnswerImage(img);
+            }
+          }
+        } catch (err) {
+          console.error('Failed loading problem images from IndexedDB:', err);
+        }
+      })();
+    } else {
+      setBaseImage(null);
+      setAnswerImage(null);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProblem.id, activeProblem.mode, activeProblem.baseImageKey, activeProblem.answerImageKey]);
+
+  // Debounced workspace save to IndexedDB
+  const persistWorkspace = useCallback(
+    (problemId: string, nextStrokes: StrokeEntity[], nextMasks: MaskRect[]) => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = window.setTimeout(() => {
+        saveWorkspace({
+          problemId,
+          strokes: nextStrokes,
+          masks: nextMasks,
+          updatedAt: Date.now(),
+        }).catch((err) => console.error('Failed saving workspace:', err));
+      }, 280);
+    },
+    []
+  );
+
+  // Stroke History Mutations
+  const applyStrokesMutation = useCallback(
+    (updater: (prev: StrokeEntity[]) => StrokeEntity[]) => {
+      setStrokes((prev) => {
+        const next = updater(prev);
+        setUndoStack((u) => [...u.slice(-(MAX_HISTORY - 1)), prev]);
+        setRedoStack([]);
+        persistWorkspace(activeProblem.id, next, masks);
+        return next;
+      });
+    },
+    [activeProblem.id, masks, persistWorkspace]
+  );
+
+  const handleCommitStroke = useCallback(
+    (stroke: StrokeEntity) => {
+      applyStrokesMutation((prev) => [...prev, stroke]);
+    },
+    [applyStrokesMutation]
+  );
+
+  const handleRemoveStrokes = useCallback(
+    (ids: string[]) => {
+      const idSet = new Set(ids);
+      applyStrokesMutation((prev) => prev.filter((s) => !idSet.has(s.id)));
+    },
+    [applyStrokesMutation]
+  );
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((u) => {
+      if (u.length === 0) return u;
+      const previous = u[u.length - 1];
+      setRedoStack((r) => [...r, strokes]);
+      setStrokes(previous);
+      persistWorkspace(activeProblem.id, previous, masks);
+      return u.slice(0, -1);
+    });
+  }, [strokes, activeProblem.id, masks, persistWorkspace]);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((r) => {
+      if (r.length === 0) return r;
+      const restored = r[r.length - 1];
+      setUndoStack((u) => [...u, strokes]);
+      setStrokes(restored);
+      persistWorkspace(activeProblem.id, restored, masks);
+      return r.slice(0, -1);
+    });
+  }, [strokes, activeProblem.id, masks, persistWorkspace]);
+
+  const handleClearStrokes = useCallback(() => {
+    if (strokes.length === 0) return;
+    applyStrokesMutation(() => []);
+    showToast('已清空当前画迹（可随时撤销恢复）');
+  }, [strokes.length, applyStrokesMutation, showToast]);
+
+  const handleChangeMasks = useCallback(
+    (nextMasks: MaskRect[]) => {
+      setMasks(nextMasks);
+      persistWorkspace(activeProblem.id, strokes, nextMasks);
+    },
+    [activeProblem.id, strokes, persistWorkspace]
+  );
+
+  const handleChangeAlignment = useCallback(
+    (align: ImageAlignment) => {
+      if (activeProblem.isBuiltin) return;
+      const updated: ProblemRecord = {
+        ...activeProblem,
+        answerAlignment: align,
+        updatedAt: Date.now(),
+      };
+      setUserProblems((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      saveUserProblem(updated).catch(() => undefined);
+    },
+    [activeProblem]
+  );
+
+  // Mode A Smooth Step Animation Loop (StrictMode-safe via refs)
+  useEffect(() => {
+    if (!isPlaying || !vectorScene) return;
+    let rafId = 0;
+    let lastTs = performance.now();
+    const STEP_DURATION_MS = 1850; // Base smooth draw duration per step at 1x
+    const maxStepIdx = vectorScene.steps.length - 1;
+
+    const tick = (now: number) => {
+      const dt = Math.min(80, now - lastTs);
+      lastTs = now;
+
+      let idx = animStateRef.current.stepIndex;
+      if (idx < 0) idx = 0;
+      let prog = animStateRef.current.progress + (dt / STEP_DURATION_MS) * playbackSpeed;
+
+      if (prog >= 1) {
+        if (idx < maxStepIdx) {
+          idx += 1;
+          prog = 0;
+          animStateRef.current = { stepIndex: idx, progress: prog };
+          setActiveStepIndex(idx);
+          setStepProgress(prog);
+        } else {
+          prog = 1;
+          animStateRef.current = { stepIndex: idx, progress: 1 };
+          setStepProgress(1);
+          setIsPlaying(false);
+          return;
+        }
+      } else {
+        animStateRef.current = { stepIndex: idx, progress: prog };
+        setStepProgress(prog);
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, vectorScene, playbackSpeed]);
+
+  const ensureAnswerLayerVisible = useCallback(() => {
+    setLayerConfig((prev) => ({
+      ...prev,
+      showAnswer: true,
+      answerOpacity: prev.answerOpacity < 0.2 ? 0.95 : prev.answerOpacity,
+    }));
+  }, []);
+
+  const handleTogglePlay = () => {
+    if (!vectorScene) return;
+    if (isPlaying) {
+      setIsPlaying(false);
+      return;
+    }
+    ensureAnswerLayerVisible();
+    if (activeStepIndex < 0 || (activeStepIndex >= vectorScene.steps.length - 1 && stepProgress >= 0.99)) {
+      setActiveStepIndex(0);
+      setStepProgress(0);
+    }
+    setIsPlaying(true);
+  };
+
+  const handleNextStep = () => {
+    if (!vectorScene) return;
+    setIsPlaying(false);
+    ensureAnswerLayerVisible();
+    if (activeStepIndex < vectorScene.steps.length - 1) {
+      setActiveStepIndex((i) => i + 1);
+      setStepProgress(1);
+    } else {
+      setStepProgress(1);
+    }
+  };
+
+  const handlePrevStep = () => {
+    if (!vectorScene) return;
+    setIsPlaying(false);
+    if (activeStepIndex <= 0) {
+      setActiveStepIndex(-1);
+      setStepProgress(1);
+      setLayerConfig((prev) => ({ ...prev, showAnswer: false, answerOpacity: 0 }));
+    } else {
+      setActiveStepIndex((i) => i - 1);
+      setStepProgress(1);
+    }
+  };
+
+  const handleResetAnimation = () => {
+    setIsPlaying(false);
+    setActiveStepIndex(-1);
+    setStepProgress(1);
+    setLayerConfig((prev) => ({ ...prev, showAnswer: false, answerOpacity: 0 }));
+  };
+
+  const handleSeekStep = (idx: number) => {
+    setIsPlaying(false);
+    ensureAnswerLayerVisible();
+    setActiveStepIndex(idx);
+    setStepProgress(1);
+  };
+
+  const handleCycleSpeed = () => {
+    setPlaybackSpeed((cur) => {
+      const idx = PLAYBACK_SPEEDS.indexOf(cur);
+      return PLAYBACK_SPEEDS[(idx + 1) % PLAYBACK_SPEEDS.length];
+    });
+  };
+
+  // Category & Problem Navigation
+  const handleSelectCategory = (catId: ExamCategoryId) => {
+    setSelectedCategoryId(catId);
+    const firstInCat = allProblems.find((p) => p.categoryId === catId);
+    if (firstInCat) {
+      setActiveProblemId(firstInCat.id);
+    } else {
+      setActiveProblemId(`blank-sheet-${catId}`);
+    }
+    if (catId === 'q8') {
+      setCheatsheetOpen(true);
+    }
+  };
+
+  const handleDeleteProblem = async (prob: ProblemRecord) => {
+    await deleteUserProblem(prob);
+    setUserProblems((prev) => prev.filter((p) => p.id !== prob.id));
+    if (activeProblemId === prob.id) {
+      const fallback = allProblems.find((p) => p.id !== prob.id && p.categoryId === prob.categoryId);
+      setActiveProblemId(fallback ? fallback.id : `blank-sheet-${prob.categoryId}`);
+    }
+    showToast('已删除该导入题目');
+  };
+
+  const handleImportedProblems = (imported: ProblemRecord[]) => {
+    if (imported.length === 0) return;
+    setUserProblems((prev) => [...prev, ...imported]);
+    setSelectedCategoryId(imported[0].categoryId);
+    setActiveProblemId(imported[0].id);
+    showToast(`成功导入 ${imported.length} 道题目，已自动绑定参考答案层！`);
+  };
+
+  // Backup Export / Import (JSON)
+  const handleExportBackup = async () => {
+    try {
+      const payload = await buildBackupPayload(prefs);
+      const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `机械制图题库备份_${stamp}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('已导出完整备份 JSON（含题库、遮罩、画迹与进度）');
+    } catch {
+      showToast('导出备份失败，请重试');
+    }
+  };
+
+  const handleImportBackup = async (file: File) => {
+    try {
+      const text = await file.text();
+      const payload = JSON.parse(text) as BackupPayload;
+      const restoredPrefs = await restoreBackupPayload(payload);
+      if (restoredPrefs) {
+        setPrefs((prev) => ({ ...prev, ...restoredPrefs }));
+      }
+      const list = await listUserProblems();
+      setUserProblems(list);
+      showToast(`备份导入成功，共恢复 ${list.length} 道自定义题目！`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '导入备份失败：文件格式错误');
+    }
+  };
+
+  const examSimMode = prefs.practiceRealism === 'exam-sim';
+
+  const handleTogglePracticeRealism = useCallback(() => {
+    setPrefs((p) => {
+      const next = p.practiceRealism === 'exam-sim' ? 'assist' : 'exam-sim';
+      if (next === 'exam-sim') {
+        setToolMode((cur) => (cur === 'line' || cur === 'circle' || cur === 'arc' ? 'freehand' : cur));
+        showToast('已切至考场仿真：关闭数码外挂，使用真实刻度尺、靠山推平行与物理圆规！');
+      } else {
+        showToast('已切至快捷辅助：恢复激光对正线、角度磁吸与数字读数');
+      }
+      return { ...p, practiceRealism: next };
+    });
+  }, [showToast]);
+
+  const handleToggleRuler = useCallback(() => {
+    setRuler((prev) => {
+      if (prev.visible) {
+        return { ...prev, visible: false, railLocked: false };
+      }
+      const center = canvasRef.current?.getViewportCenterWorld() || {
+        x: activeProblem.worldWidth / 2,
+        y: activeProblem.worldHeight / 2,
+      };
+      showToast('已取出 20cm 刻度尺：手指移转尺子（可点“放靠山”推平行），Pencil 贴边画线');
+      return {
+        ...prev,
+        visible: true,
+        railLocked: false,
+        x: center.x,
+        y: center.y,
+      };
+    });
+    setToolMode((cur) =>
+      cur === 'pan' || cur === 'mask' || cur === 'eraser-stroke' || cur === 'eraser-pixel'
+        ? 'freehand'
+        : cur
+    );
+  }, [activeProblem.worldWidth, activeProblem.worldHeight, showToast]);
+
+  const handleCenterRuler = useCallback(() => {
+    const center = canvasRef.current?.getViewportCenterWorld() || {
+      x: activeProblem.worldWidth / 2,
+      y: activeProblem.worldHeight / 2,
+    };
+    setRuler((prev) => {
+      const moved = { ...prev, x: center.x, y: center.y };
+      return prev.railLocked ? lockBackingRailForRuler(moved, prev.railEdgeIndex) : moved;
+    });
+  }, [activeProblem.worldWidth, activeProblem.worldHeight]);
+
+  const handleToggleCompass = useCallback(() => {
+    setCompass((prev) => {
+      if (prev.visible) {
+        return { ...prev, visible: false };
+      }
+      const center = canvasRef.current?.getViewportCenterWorld() || {
+        x: activeProblem.worldWidth / 2,
+        y: activeProblem.worldHeight / 2,
+      };
+      showToast('已取出物理圆规/分规：拖红针定心、蓝脚量距、顶柄锁距搬运“宽相等”，Pencil 划弧');
+      return {
+        ...prev,
+        visible: true,
+        cx: center.x - 30,
+        cy: center.y,
+      };
+    });
+    setToolMode((cur) =>
+      cur === 'pan' || cur === 'mask' || cur === 'eraser-stroke' || cur === 'eraser-pixel'
+        ? 'freehand'
+        : cur
+    );
+  }, [activeProblem.worldWidth, activeProblem.worldHeight, showToast]);
+
+  const handleCenterCompass = useCallback(() => {
+    const center = canvasRef.current?.getViewportCenterWorld() || {
+      x: activeProblem.worldWidth / 2,
+      y: activeProblem.worldHeight / 2,
+    };
+    setCompass((prev) => ({ ...prev, cx: center.x - 30, cy: center.y }));
+  }, [activeProblem.worldWidth, activeProblem.worldHeight]);
+
+  const handleExportPng = (includeAnswer: boolean) => {
+    exportCompositePng({
+      problem: activeProblem,
+      paperStyle: prefs.paperStyle,
+      gridStyle: prefs.gridStyle,
+      strokes,
+      masks,
+      includeAnswer,
+      answerOpacity: includeAnswer ? Math.max(0.85, layerConfig.answerOpacity) : 0,
+      vectorScene,
+      activeStepIndex: activeStepIndex >= 0 ? activeStepIndex : undefined,
+      baseImage,
+      answerImage,
+      alignment: activeProblem.answerAlignment,
+    });
+    showToast(includeAnswer ? '已导出高清叠合对比 PNG' : '已导出高清作图 PNG，可直接发给 AI 批改');
+  };
+
+  const hasAnswerLayer =
+    (activeProblem.mode === 'vector' && Boolean(vectorScene)) ||
+    (activeProblem.mode === 'image' && Boolean(answerImage));
+
+  return (
+    <div className="w-screen h-screen flex flex-col overflow-hidden bg-slate-100">
+      {/* Top Toolbar */}
+      <TopToolbar
+        category={activeCategory}
+        problem={activeProblem}
+        mastery={prefs.masteryMap[activeProblem.id] || 'unstarted'}
+        practiceRealism={prefs.practiceRealism}
+        pencilOnly={prefs.pencilOnly}
+        cheatsheetOpen={cheatsheetOpen}
+        focusMode={focusMode}
+        zoom={zoom}
+        onToggleSidebar={() => setSidebarOpen(true)}
+        onChangeMastery={(status: MasteryStatus) =>
+          setPrefs((p) => ({
+            ...p,
+            masteryMap: { ...p.masteryMap, [activeProblem.id]: status },
+          }))
+        }
+        onTogglePracticeRealism={handleTogglePracticeRealism}
+        onTogglePencilOnly={() => {
+          setPrefs((p) => {
+            const next = !p.pencilOnly;
+            showToast(
+              next
+                ? '已开启 Pencil 专用防误触（手指自动平移/双指捏合缩放）'
+                : '已切换触控/鼠标模式（单指与鼠标均可直接绘制）'
+            );
+            return { ...p, pencilOnly: next };
+          });
+        }}
+        onOpenImport={() => {
+          setImportDefaultCat(activeCategory.id);
+          setImportModalOpen(true);
+        }}
+        onExportPng={handleExportPng}
+        onToggleCheatsheet={() => setCheatsheetOpen((v) => !v)}
+        onToggleFocusMode={() => {
+          setFocusMode((v) => {
+            const next = !v;
+            if (next) {
+              setSidebarOpen(false);
+              setCheatsheetOpen(false);
+            }
+            return next;
+          });
+        }}
+      />
+
+      {/* Main Workspace Area */}
+      <div className="flex-1 flex min-h-0 relative overflow-hidden">
+        {/* Left Compact GB Drafting Palette */}
+        <DrawingPalette
+          toolMode={toolMode}
+          linePreset={linePreset}
+          waveColor={prefs.waveColor}
+          examSimMode={examSimMode}
+          angleSnap={prefs.angleSnap}
+          rulerVisible={ruler.visible}
+          compassVisible={compass.visible}
+          showCrosshair={prefs.showCrosshair}
+          paperStyle={prefs.paperStyle}
+          gridStyle={prefs.gridStyle}
+          baseLineWidth={prefs.baseLineWidth}
+          eraserPixelRadius={prefs.eraserPixelRadius}
+          canUndo={undoStack.length > 0}
+          canRedo={redoStack.length > 0}
+          showMaskTool={activeProblem.mode === 'image'}
+          onSelectTool={setToolMode}
+          onSelectPreset={setLinePreset}
+          onToggleWaveColor={() =>
+            setPrefs((p) => ({
+              ...p,
+              waveColor: p.waveColor === '#334155' ? '#DC2626' : '#334155',
+            }))
+          }
+          onToggleAngleSnap={() => setPrefs((p) => ({ ...p, angleSnap: !p.angleSnap }))}
+          onToggleRuler={handleToggleRuler}
+          onToggleCompass={handleToggleCompass}
+          onToggleCrosshair={() => setPrefs((p) => ({ ...p, showCrosshair: !p.showCrosshair }))}
+          onChangePaperStyle={(paperStyle) => setPrefs((p) => ({ ...p, paperStyle }))}
+          onChangeGridStyle={(gridStyle) => setPrefs((p) => ({ ...p, gridStyle }))}
+          onChangeBaseLineWidth={(baseLineWidth) => setPrefs((p) => ({ ...p, baseLineWidth }))}
+          onChangeEraserRadius={(eraserPixelRadius) =>
+            setPrefs((p) => ({ ...p, eraserPixelRadius }))
+          }
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onFitScreen={() => canvasRef.current?.fitToScreen()}
+          onClearStrokes={handleClearStrokes}
+        />
+
+        {/* Center Multi-Layer Drafting Canvas */}
+        <main className="flex-1 relative min-w-0 h-full overflow-hidden">
+          <DraftingCanvas
+            ref={canvasRef}
+            problem={activeProblem}
+            vectorScene={vectorScene}
+            activeStepIndex={activeStepIndex}
+            stepProgress={stepProgress}
+            baseImage={baseImage}
+            answerImage={answerImage}
+            strokes={strokes}
+            masks={masks}
+            layerConfig={layerConfig}
+            holdCompareActive={holdCompareActive}
+            toolMode={toolMode}
+            linePreset={linePreset}
+            baseLineWidth={prefs.baseLineWidth}
+            waveColor={prefs.waveColor}
+            eraserPixelRadius={prefs.eraserPixelRadius}
+            examSimMode={examSimMode}
+            pencilOnly={prefs.pencilOnly}
+            angleSnap={prefs.angleSnap}
+            ruler={ruler}
+            rulerAngleSnap={prefs.rulerAngleSnap}
+            compass={compass}
+            showCrosshair={prefs.showCrosshair}
+            paperStyle={prefs.paperStyle}
+            gridStyle={prefs.gridStyle}
+            alignmentMode={alignmentMode}
+            onCommitStroke={handleCommitStroke}
+            onRemoveStrokes={handleRemoveStrokes}
+            onChangeMasks={handleChangeMasks}
+            onChangeAlignment={handleChangeAlignment}
+            onChangeRuler={setRuler}
+            onChangeCompass={setCompass}
+            onZoomChange={setZoom}
+          />
+
+          {/* Floating Physical Ruler / Backing Rail / Compass Bar */}
+          <RulerToolbar
+            examSimMode={examSimMode}
+            ruler={ruler}
+            compass={compass}
+            angleSnap={prefs.rulerAngleSnap}
+            onChangeShape={(shape: RulerShape) =>
+              setRuler((r) => {
+                const updated = { ...r, shape, railEdgeIndex: 0 };
+                return r.railLocked ? lockBackingRailForRuler(updated, 0) : updated;
+              })
+            }
+            onSetAngle={(angleDeg: number) =>
+              setRuler((r) => ({ ...r, angleDeg, railLocked: false }))
+            }
+            onToggleRailLock={() =>
+              setRuler((r) => {
+                if (r.railLocked) {
+                  showToast('已撤走靠山尺，可自由旋转摆正角度');
+                  return { ...r, railLocked: false };
+                }
+                showToast('已放好固定靠山尺：现在拖动尺子只会沿轨道纯平推，零偏角！');
+                return lockBackingRailForRuler(r, r.railEdgeIndex);
+              })
+            }
+            onCycleRailEdge={() =>
+              setRuler((r) => {
+                const nextIdx = (r.railEdgeIndex + 1) % 3;
+                return lockBackingRailForRuler(r, nextIdx);
+              })
+            }
+            onToggleAngleSnap={() =>
+              setPrefs((p) => ({ ...p, rulerAngleSnap: !p.rulerAngleSnap }))
+            }
+            onCenterRuler={handleCenterRuler}
+            onCloseRuler={() => setRuler((r) => ({ ...r, visible: false, railLocked: false }))}
+            onToggleCompassLock={() =>
+              setCompass((c) => {
+                const next = !c.radiusLocked;
+                showToast(
+                  next
+                    ? '已锁紧圆规螺母：拖顶部圆柄即可搬运“宽相等”尺寸不走样'
+                    : '已松开螺母：可拖动蓝脚自由调整张距'
+                );
+                return { ...c, radiusLocked: next };
+              })
+            }
+            onCenterCompass={handleCenterCompass}
+            onCloseCompass={() => setCompass((c) => ({ ...c, visible: false }))}
+          />
+
+          {/* Floating Layer Control + Hold-to-Compare */}
+          <LayerPanel
+            mode={activeProblem.mode}
+            hasAnswerLayer={hasAnswerLayer}
+            hasMasks={masks.length > 0}
+            layerConfig={layerConfig}
+            holdCompareActive={holdCompareActive}
+            alignmentMode={alignmentMode}
+            alignment={activeProblem.answerAlignment}
+            onChangeLayer={setLayerConfig}
+            onSetHoldCompare={setHoldCompareActive}
+            onToggleAlignmentMode={() => {
+              setAlignmentMode((v) => {
+                const next = !v;
+                if (next) {
+                  setLayerConfig((lc) => ({
+                    ...lc,
+                    showAnswer: true,
+                    answerOpacity: Math.max(0.5, lc.answerOpacity),
+                  }));
+                }
+                return next;
+              });
+            }}
+            onChangeAlignment={handleChangeAlignment}
+          />
+
+          {/* Mode B Blank-Sheet Prompt Banner (for Q4-Q8 when no user image imported yet) */}
+          {activeProblem.mode === 'blank-sheet' && !focusMode && (
+            <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 max-w-[92%] bg-white/95 backdrop-blur-sm border border-slate-200 rounded-2xl shadow-lg px-4 py-2.5 flex flex-wrap items-center gap-3 text-xs">
+              <div className="text-slate-700">
+                <span className="font-bold text-slate-900">
+                  {activeCategory.id === 'q8'
+                    ? '11-2 螺纹紧固件自由绘图纸'
+                    : `第 ${activeCategory.index} 题 · ${activeCategory.shortName}（真题底图模式）`}
+                </span>
+                <span className="ml-2 text-slate-500">
+                  {activeCategory.id === 'q8'
+                    ? '配合右侧比例速查表直接在网格纸练习比例画法，也可导入参考图'
+                    : '直接导入作业答案图，系统自动去红线生成空白练习底图并支持按住叠合对比'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportDefaultCat(activeCategory.id);
+                    setImportModalOpen(true);
+                  }}
+                  className="h-9 px-3 rounded-xl bg-[#0F4C81] hover:bg-sky-800 text-white font-semibold flex items-center gap-1.5"
+                >
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  <span>导入作业答案图</span>
+                </button>
+                {!cheatsheetOpen && (
+                  <button
+                    type="button"
+                    onClick={() => setCheatsheetOpen(true)}
+                    className="h-9 px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold flex items-center gap-1.5"
+                  >
+                    <BookOpen className="w-3.5 h-3.5 text-[#0F4C81]" />
+                    <span>{activeCategory.hasFastenerTable ? '打开比例速查表' : '打开防扣分小抄'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Mode A Step-by-Step Vector Animation Player */}
+          {activeProblem.mode === 'vector' && vectorScene && (
+            <AnimationPlayer
+              scene={vectorScene}
+              activeStepIndex={activeStepIndex}
+              stepProgress={stepProgress}
+              isPlaying={isPlaying}
+              speed={playbackSpeed}
+              q3Variant={q3Variant}
+              onPrevStep={handlePrevStep}
+              onNextStep={handleNextStep}
+              onTogglePlay={handleTogglePlay}
+              onReset={handleResetAnimation}
+              onSeekStep={handleSeekStep}
+              onCycleSpeed={handleCycleSpeed}
+              onChangeQ3Variant={(v) => {
+                setQ3Variant(v);
+                ensureAnswerLayerVisible();
+              }}
+            />
+          )}
+        </main>
+
+        {/* Right Collapsible Cheatsheet & Fastener Table Drawer */}
+        <CheatsheetDrawer
+          open={cheatsheetOpen && !focusMode}
+          category={activeCategory}
+          checkedMap={prefs.checkedCheatsheetIds}
+          onToggleCheck={(id) =>
+            setPrefs((p) => ({
+              ...p,
+              checkedCheatsheetIds: {
+                ...p.checkedCheatsheetIds,
+                [id]: !p.checkedCheatsheetIds[id],
+              },
+            }))
+          }
+          onResetCategoryChecks={(ids) =>
+            setPrefs((p) => {
+              const next = { ...p.checkedCheatsheetIds };
+              ids.forEach((id) => delete next[id]);
+              return { ...p, checkedCheatsheetIds: next };
+            })
+          }
+          onClose={() => setCheatsheetOpen(false)}
+        />
+      </div>
+
+      {/* Collapsible Left Sidebar Drawer */}
+      <Sidebar
+        open={sidebarOpen}
+        examDate={prefs.examDate}
+        selectedCategoryId={selectedCategoryId}
+        activeProblemId={activeProblem.id}
+        allProblems={allProblems}
+        masteryMap={prefs.masteryMap}
+        onClose={() => setSidebarOpen(false)}
+        onChangeExamDate={(examDate) => setPrefs((p) => ({ ...p, examDate }))}
+        onSelectCategory={handleSelectCategory}
+        onSelectProblem={(prob) => {
+          setSelectedCategoryId(prob.categoryId);
+          setActiveProblemId(prob.id);
+        }}
+        onDeleteProblem={handleDeleteProblem}
+        onOpenImport={(catId) => {
+          setImportDefaultCat(catId);
+          setImportModalOpen(true);
+        }}
+        onExportBackup={handleExportBackup}
+        onImportBackup={handleImportBackup}
+      />
+
+      {/* Mode B Image Import & Red-Line Removal Modal */}
+      <ImageImportModal
+        open={importModalOpen}
+        defaultCategoryId={importDefaultCat}
+        onClose={() => setImportModalOpen(false)}
+        onImported={handleImportedProblems}
+      />
+
+      {/* Subtle Toast Feedback */}
+      {toast && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 text-white text-xs font-medium px-4 py-2 rounded-full shadow-xl pointer-events-none">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;
