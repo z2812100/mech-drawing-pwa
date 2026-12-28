@@ -281,6 +281,13 @@ export const App: React.FC = () => {
     [applyStrokesMutation]
   );
 
+  const handleUpdateStroke = useCallback(
+    (stroke: StrokeEntity) => {
+      applyStrokesMutation((prev) => prev.map((s) => (s.id === stroke.id ? stroke : s)));
+    },
+    [applyStrokesMutation]
+  );
+
   const handleRemoveStrokes = useCallback(
     (ids: string[]) => {
       const idSet = new Set(ids);
@@ -755,6 +762,7 @@ export const App: React.FC = () => {
             gridStyle={prefs.gridStyle}
             alignmentMode={alignmentMode}
             onCommitStroke={handleCommitStroke}
+            onUpdateStroke={handleUpdateStroke}
             onRemoveStrokes={handleRemoveStrokes}
             onChangeMasks={handleChangeMasks}
             onChangeAlignment={handleChangeAlignment}
@@ -840,6 +848,67 @@ export const App: React.FC = () => {
             }}
             onChangeAlignment={handleChangeAlignment}
           />
+
+          {/* Floating Instant Eraser Size Control Bar (appears whenever Local Eraser is active) */}
+          {toolMode === 'eraser-pixel' && (
+            <div
+              className={`absolute left-1/2 -translate-x-1/2 z-30 max-w-[94%] bg-white/95 backdrop-blur-sm border border-slate-200 rounded-2xl shadow-xl px-3.5 py-2 flex flex-wrap items-center gap-2.5 text-xs select-none ${
+                ruler.visible || compass.visible ? 'top-16' : 'top-3'
+              }`}
+            >
+              <span className="font-bold text-slate-800 whitespace-nowrap">橡皮大小</span>
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    [6, '极细'],
+                    [14, '中'],
+                    [26, '大'],
+                    [40, '超大'],
+                  ] as const
+                ).map(([r, label]) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setPrefs((p) => ({ ...p, eraserPixelRadius: r }))}
+                    className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold transition ${
+                      prefs.eraserPixelRadius === r
+                        ? 'bg-red-600 text-white border-red-600'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="range"
+                  min={4}
+                  max={48}
+                  step={1}
+                  value={prefs.eraserPixelRadius}
+                  onChange={(e) =>
+                    setPrefs((p) => ({
+                      ...p,
+                      eraserPixelRadius: parseInt(e.target.value, 10),
+                    }))
+                  }
+                  className="w-28 sm:w-36 draft-slider"
+                />
+                <div
+                  className="shrink-0 rounded-full border-2 border-red-500 bg-red-100/70"
+                  style={{
+                    width: `${Math.max(10, Math.min(30, prefs.eraserPixelRadius * 0.75))}px`,
+                    height: `${Math.max(10, Math.min(30, prefs.eraserPixelRadius * 0.75))}px`,
+                  }}
+                  title={`当前橡皮半径 ${prefs.eraserPixelRadius}px`}
+                />
+                <span className="font-mono text-[11px] font-semibold text-slate-600 w-9 text-right">
+                  {prefs.eraserPixelRadius}px
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* Mode B Blank-Sheet Prompt Banner (for Q4-Q8 when no user image imported yet) */}
           {activeProblem.mode === 'blank-sheet' && !focusMode && (

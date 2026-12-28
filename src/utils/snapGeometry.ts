@@ -24,13 +24,15 @@ const PRIORITY_BONUS: Record<SnapTargetKind, number> = {
 export function collectSnapTargets(
   strokes: StrokeEntity[],
   vectorScene: VectorScene | null,
-  compass?: CompassState
+  compass?: CompassState,
+  excludeStrokeId?: string | null
 ): SnapTarget[] {
   const targets: SnapTarget[] = [];
   const lineSegs: Array<[Point2D, Point2D]> = [];
 
   for (const s of strokes) {
     if (s.kind === 'eraser-pixel') continue;
+    if (excludeStrokeId && s.id === excludeStrokeId) continue;
     if (s.kind === 'point' && s.points.length >= 1) {
       targets.push({ x: s.points[0].x, y: s.points[0].y, kind: 'point' });
     } else if (s.kind === 'line' && s.points.length >= 2) {

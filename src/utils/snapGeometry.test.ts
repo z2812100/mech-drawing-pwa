@@ -93,4 +93,23 @@ describe('Gentle Point, Intersection & Ruler Edge Micro-Snap Engine', () => {
     expect(railRes.ruler.y).toBeCloseTo(tri.y, 6); // strictly stays on horizontal rail!
     expect(getRulerWorldGeometry(railRes.ruler).edges[2].p1.x).toBeCloseTo(leftLegX + 3.5, 6);
   });
+
+  it('excludes a dragged point from snap targets so sub-millimeter sliding along ruler never sticks back', () => {
+    const ruler = makeRuler({ x: 500, y: 400, angleDeg: 0 }); // top edge y = 366
+    const edge = getRulerWorldGeometry(ruler).edges[0];
+    const dot = makeDot('d-move', 420, 366);
+    const otherDot = makeDot('d-other', 500, 366);
+
+    const targetsWithoutSelf = collectSnapTargets([dot, otherDot], null, undefined, 'd-move');
+    // Sliding 2px (0.5mm) right from 420 -> 422 must stay smoothly at 422, not snap back to 420
+    const nudged = snapPointAlongRulerEdge(edge, { x: 422, y: 365 }, targetsWithoutSelf, 10);
+    expect(nudged.snappedTarget).toBeNull();
+    expect(nudged.point.x).toBeCloseTo(422, 6);
+    expect(nudged.point.y).toBeCloseTo(366, 6);
+
+    // Sliding near another dot at 500 still cleanly snaps to 500
+    const nearOther = snapPointAlongRulerEdge(edge, { x: 497, y: 365 }, targetsWithoutSelf, 10);
+    expect(nearOther.snappedTarget).not.toBeNull();
+    expect(nearOther.point.x).toBeCloseTo(500, 6);
+  });
 });

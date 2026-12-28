@@ -90,6 +90,7 @@ interface DraftingCanvasProps {
   gridStyle: GridStyle;
   alignmentMode: boolean;
   onCommitStroke: (stroke: StrokeEntity) => void;
+  onUpdateStroke: (stroke: StrokeEntity) => void;
   onRemoveStrokes: (ids: string[]) => void;
   onChangeMasks: (masks: MaskRect[]) => void;
   onChangeAlignment: (align: ImageAlignment) => void;
@@ -273,6 +274,7 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       gridStyle,
       alignmentMode,
       onCommitStroke,
+      onUpdateStroke,
       onRemoveStrokes,
       onChangeMasks,
       onChangeAlignment,
@@ -354,6 +356,8 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       angleDeg: number;
       lockedRulerEdge: RulerEdge | null;
       compassSweep: CompassSweepTracker | null;
+      movingPointId: string | null;
+      movingPointOrigPos: Point2D | null;
     } | null>(null);
     const erasedIdsSessionRef = useRef<Set<string>>(new Set());
 
@@ -684,7 +688,9 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       ctx.rect(0, 0, problem.worldWidth, problem.worldHeight);
       ctx.clip();
 
+      const hiddenMovingId = activeStrokeRef.current?.movingPointId || null;
       for (const stroke of strokes) {
+        if (hiddenMovingId && stroke.id === hiddenMovingId) continue;
         drawUserStroke(ctx, stroke);
       }
       if (activeStrokeRef.current && activeStrokeRef.current.stroke.kind === 'eraser-pixel') {
@@ -809,23 +815,27 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       if (activeStrokeRef.current && activeStrokeRef.current.stroke.kind !== 'eraser-pixel') {
         const { stroke, snappedDeg, angleDeg, lockedRulerEdge, compassSweep } = activeStrokeRef.current;
 
-        // 5a. Active Point Placement Preview (dedicated "打点" tool)
+        // 5a. Active Point Placement / Slide-Along-Ruler Micro-Adjust Preview
         if (stroke.kind === 'point' && stroke.points.length >= 1) {
           const p = stroke.points[0];
+          const isAdjusting = Boolean(activeStrokeRef.current.movingPointId);
           ctx.save();
           if (lockedRulerEdge) {
             const n = lockedRulerEdge.outwardNormal;
-            ctx.strokeStyle = '#DC2626';
-            ctx.lineWidth = 1.8 / cam.zoom;
+            // Precision sighting needle aiming straight into the ruler mm ticks!
+            ctx.strokeStyle = isAdjusting ? '#D97706' : '#DC2626';
+            ctx.lineWidth = 1.9 / cam.zoom;
             ctx.beginPath();
-            ctx.moveTo(p.x - n.x * (10 / cam.zoom), p.y - n.y * (10 / cam.zoom));
+            ctx.moveTo(p.x - n.x * (12 / cam.zoom), p.y - n.y * (12 / cam.zoom));
             ctx.lineTo(p.x + n.x * (10 / cam.zoom), p.y + n.y * (10 / cam.zoom));
             ctx.stroke();
           }
-          ctx.strokeStyle = 'rgba(220, 38, 38, 0.55)';
-          ctx.lineWidth = 1.6 / cam.zoom;
+          ctx.fillStyle = isAdjusting ? 'rgba(245, 158, 11, 0.22)' : 'rgba(220, 38, 38, 0.16)';
+          ctx.strokeStyle = isAdjusting ? '#D97706' : 'rgba(220, 38, 38, 0.72)';
+          ctx.lineWidth = 1.7 / cam.zoom;
           ctx.beginPath();
-          ctx.arc(p.x, p.y, 7 / cam.zoom, 0, Math.PI * 2);
+          ctx.arc(p.x, p.y, 8 / cam.zoom, 0, Math.PI * 2);
+          ctx.fill();
           ctx.stroke();
           ctx.restore();
         } else if (lockedRulerEdge && stroke.kind === 'line' && stroke.points.length >= 2) {
@@ -1281,6 +1291,8 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           angleDeg: 0,
           lockedRulerEdge: null,
           compassSweep: null,
+          movingPointId: null,
+          movingPointOrigPos: null,
         };
         return;
       }
@@ -1302,6 +1314,8 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           angleDeg: 0,
           lockedRulerEdge: null,
           compassSweep: null,
+          movingPointId: null,
+          movingPointOrigPos: null,
         };
         redrawInkCanvas();
         return;
@@ -1338,8 +1352,57 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       const snapTol = 10 / cameraRef.current.zoom;
       snapIndicatorRef.current = null;
 
-      // F0: Dedicated Point Marking Tool ("打点") — works freely AND right along the ruler edge!
+      // F0: Dedicated Point Marking & Slide-Along-Ruler Micro-Adjust Tool ("打点")
       if (toolMode === 'point') {
+        // First check if Apple Pencil pressed on an EXISTING marked point -> grab & slide it along the ruler!
+        const pickupTol = Math.max(12, 16 / cameraRef.current.zoom);
+        let existingPoint: StrokeEntity | null = null;
+        let bestPickupDist = pickupTol;
+        for (let i = strokes.length - 1; i >= 0; i--) {
+          const s = strokes[i];
+          if (s.kind !== 'point' || s.points.length === 0) continue;
+          const d = dist2(worldPt, s.points[0]);
+          if (d <= bestPickupDist) {
+            bestPickupDist = d;
+            existingPoint = s;
+          }
+        }
+
+        if (existingPoint) {
+          let lockedEdge: RulerEdge | null = null;
+          const origPos = { ...existingPoint.points[0] };
+          if (rulerRef.current.visible) {
+            // Check if the grabbed point lies along (or near) a visible ruler edge -> lock sliding strictly along that edge!
+            const edgeHit = findNearestRulerEdge(
+              rulerRef.current,
+              origPos,
+              cameraRef.current.zoom,
+              true
+            );
+            if (edgeHit) {
+              lockedEdge = edgeHit.edge;
+            }
+          }
+          activeStrokeRef.current = {
+            pointerId: e.pointerId,
+            pointerType: e.pointerType,
+            stroke: {
+              ...existingPoint,
+              points: [lockedEdge ? findNearestRulerEdge(rulerRef.current, origPos, cameraRef.current.zoom, true)!.projectedPoint : origPos],
+            },
+            snappedDeg: null,
+            angleDeg: 0,
+            lockedRulerEdge: lockedEdge,
+            compassSweep: null,
+            movingPointId: existingPoint.id,
+            movingPointOrigPos: origPos,
+          };
+          redrawInkCanvas();
+          redrawOverlay();
+          return;
+        }
+
+        // Otherwise drop a brand-new point (press & slide along ruler to aim before lifting!)
         let lockedEdge: RulerEdge | null = null;
         let pt = worldPt;
 
@@ -1386,6 +1449,8 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           angleDeg: 0,
           lockedRulerEdge: lockedEdge,
           compassSweep: null,
+          movingPointId: null,
+          movingPointOrigPos: null,
         };
         redrawOverlay();
         return;
@@ -1424,6 +1489,8 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
               lastAngleRad: compHit.startAngleRad,
               totalSweepRad: 0,
             },
+            movingPointId: null,
+            movingPointOrigPos: null,
           };
           redrawOverlay();
           return;
@@ -1466,6 +1533,8 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
             angleDeg: Math.round(rulerRef.current.angleDeg),
             lockedRulerEdge: edgeHit.edge,
             compassSweep: null,
+            movingPointId: null,
+            movingPointOrigPos: null,
           };
           redrawOverlay();
           return;
@@ -1516,6 +1585,8 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         angleDeg: 0,
         lockedRulerEdge: null,
         compassSweep: null,
+        movingPointId: null,
+        movingPointOrigPos: null,
       };
       redrawOverlay();
     };
@@ -1748,15 +1819,37 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         const active = activeStrokeRef.current;
         const st = active.stroke;
 
-        // 7a0. Active Point Tool ("打点") — smooth slide to dial in exact mm tick before lifting!
+        // 7a0. Active Point Tool ("打点") — smooth slide along ruler edge to dial in exact mm tick!
+        //      Excludes the dragged point's own original coordinate from snapTargets so 0.5mm micro-adjusts never fight you!
         if (st.kind === 'point') {
           const snapTol = 10 / cameraRef.current.zoom;
           snapIndicatorRef.current = null;
+          const activeTargets = !pointSnap
+            ? []
+            : active.movingPointOrigPos
+            ? snapTargetsRef.current.filter(
+                (t) => dist2(t, active.movingPointOrigPos!) > 0.5
+              )
+            : snapTargetsRef.current;
+
+          // If dragging freely and moving onto a visible ruler edge, softly catch onto that ruler edge!
+          if (!active.lockedRulerEdge && rulerRef.current.visible) {
+            const dynEdge = findNearestRulerEdge(
+              rulerRef.current,
+              worldPt,
+              cameraRef.current.zoom,
+              isPen
+            );
+            if (dynEdge) {
+              active.lockedRulerEdge = dynEdge.edge;
+            }
+          }
+
           if (active.lockedRulerEdge) {
             const proj = snapPointAlongRulerEdge(
               active.lockedRulerEdge,
               worldPt,
-              pointSnap ? snapTargetsRef.current : [],
+              activeTargets,
               snapTol
             );
             st.points[0] = proj.point;
@@ -1764,7 +1857,7 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
               ? { x: proj.snappedTarget.x, y: proj.snappedTarget.y }
               : null;
           } else if (pointSnap) {
-            const near = findNearestSnapTarget(worldPt, snapTargetsRef.current, snapTol);
+            const near = findNearestSnapTarget(worldPt, activeTargets, snapTol);
             st.points[0] = near ? { x: near.x, y: near.y } : worldPt;
             snapIndicatorRef.current = near ? { x: near.x, y: near.y } : null;
           } else {
@@ -1959,6 +2052,8 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       if (activeStrokeRef.current?.pointerId === e.pointerId) {
         const wasLockedToRuler = Boolean(activeStrokeRef.current.lockedRulerEdge);
         const wasCompassSweep = activeStrokeRef.current.compassSweep;
+        const movingPointId = activeStrokeRef.current.movingPointId;
+        const movingOrig = activeStrokeRef.current.movingPointOrigPos;
         const finished = activeStrokeRef.current.stroke;
         activeStrokeRef.current = null;
 
@@ -2035,6 +2130,16 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           return;
         }
         if (finished.kind === 'circle' && (finished.radius ?? 0) < 3) {
+          redrawOverlay();
+          return;
+        }
+
+        if (movingPointId) {
+          if (!movingOrig || dist2(movingOrig, finished.points[0]) > 0.25) {
+            onUpdateStroke(finished);
+          } else {
+            redrawInkCanvas();
+          }
           redrawOverlay();
           return;
         }
@@ -2121,6 +2226,16 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         {alignmentMode && problem.mode === 'image' && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 bg-amber-600 text-white text-xs font-medium px-4 py-2 rounded-full shadow-lg pointer-events-none">
             对齐微调模式：直接拖动画布微调答案图位置（右侧图层面板可调缩放与旋转）
+          </div>
+        )}
+
+        {toolMode === 'point' && (
+          <div
+            className={`absolute left-1/2 -translate-x-1/2 z-20 bg-slate-900/90 text-white text-xs px-4 py-1.5 rounded-full shadow-lg pointer-events-none whitespace-nowrap ${
+              ruler.visible || compass.visible ? 'top-16' : 'top-3'
+            }`}
+          >
+            打点模式：按住贴尺滑动对准刻度抬笔落点；按住已打的点可沿尺精细微调
           </div>
         )}
 

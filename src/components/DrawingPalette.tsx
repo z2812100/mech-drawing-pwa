@@ -483,8 +483,8 @@ export const DrawingPalette: React.FC<DrawingPaletteProps> = ({
               </div>
               <input
                 type="range"
-                min={6}
-                max={34}
+                min={4}
+                max={48}
                 step={2}
                 value={eraserPixelRadius}
                 onChange={(e) => onChangeEraserRadius(parseInt(e.target.value, 10))}
