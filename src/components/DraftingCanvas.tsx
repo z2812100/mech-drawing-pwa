@@ -634,7 +634,13 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           );
           ctx.rotate((align.rotationDeg * Math.PI) / 180);
           ctx.scale(align.scale, align.scale);
-          drawAnswer(ctx, answerImage, problem.worldWidth, problem.worldHeight, !!problem.originalImageKey);
+          drawAnswer(
+            ctx,
+            answerImage,
+            problem.worldWidth,
+            problem.worldHeight,
+            Boolean(problem.originalImageKey || problem.isBuiltin)
+          );
           ctx.restore();
         }
         ctx.restore();

@@ -6,6 +6,7 @@ interface LayerPanelProps {
   mode: ProblemMode;
   hasAnswerLayer: boolean;
   hasMasks: boolean;
+  allowAlignment?: boolean;
   layerConfig: LayerConfig;
   holdCompareActive: boolean;
   alignmentMode: boolean;
@@ -20,6 +21,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   mode,
   hasAnswerLayer,
   hasMasks,
+  allowAlignment = true,
   layerConfig,
   holdCompareActive,
   alignmentMode,
@@ -148,7 +150,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
           )}
 
           {/* Mode B Dual-Image Alignment Calibration */}
-          {mode === 'image' && hasAnswerLayer && (
+          {mode === 'image' && hasAnswerLayer && allowAlignment && (
             <div className="pt-2 border-t border-slate-200 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-slate-800">答案图对齐微调</span>

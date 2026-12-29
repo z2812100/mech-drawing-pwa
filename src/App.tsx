@@ -10,6 +10,7 @@ import {
   getWorkspace,
   listUserProblems,
   loadHtmlImageFromBlob,
+  loadHtmlImageFromUrl,
   restoreBackupPayload,
   saveUserProblem,
   saveWorkspace,
@@ -227,22 +228,25 @@ export const App: React.FC = () => {
       setAnswerImage(null);
       (async () => {
         try {
-          if (activeProblem.baseImageKey) {
-            const rec = await getImageRecord(activeProblem.baseImageKey);
-            if (rec && !cancelled) {
-              const img = await loadHtmlImageFromBlob(rec.blob);
-              if (!cancelled) setBaseImage(img);
+          const loadSource = async (url?: string, key?: string) => {
+            if (url) return loadHtmlImageFromUrl(url);
+            if (key) {
+              const rec = await getImageRecord(key);
+              if (rec) return loadHtmlImageFromBlob(rec.blob);
             }
-          }
-          if (activeProblem.answerImageKey) {
-            const rec = await getImageRecord(activeProblem.answerImageKey);
-            if (rec && !cancelled) {
-              const img = await loadHtmlImageFromBlob(rec.blob);
-              if (!cancelled) setAnswerImage(img);
-            }
+            return null;
+          };
+          const [loadedBase, loadedAnswer] = await Promise.all([
+            loadSource(activeProblem.baseImageUrl, activeProblem.baseImageKey),
+            loadSource(activeProblem.answerImageUrl, activeProblem.answerImageKey),
+          ]);
+          if (!cancelled) {
+            if (loadedBase) setBaseImage(loadedBase);
+            if (loadedAnswer) setAnswerImage(loadedAnswer);
           }
         } catch (err) {
-          console.error('Failed loading problem images from IndexedDB:', err);
+          console.error('Failed loading problem images:', err);
+          if (!cancelled) showToast('题图加载失败，请检查网络连接或刷新重试');
         }
       })();
     } else {
@@ -253,7 +257,16 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [editorKey, activeProblem.id, activeProblem.mode, activeProblem.baseImageKey, activeProblem.answerImageKey, showToast]);
+  }, [
+    editorKey,
+    activeProblem.id,
+    activeProblem.mode,
+    activeProblem.baseImageKey,
+    activeProblem.answerImageKey,
+    activeProblem.baseImageUrl,
+    activeProblem.answerImageUrl,
+    showToast,
+  ]);
 
   // Submit each completed edit immediately. IndexedDB serializes transactions on
   // the workspace store, including a subsequent read when switching back.
@@ -854,6 +867,7 @@ export const App: React.FC = () => {
             mode={activeProblem.mode}
             hasAnswerLayer={hasAnswerLayer}
             hasMasks={masks.length > 0}
+            allowAlignment={!activeProblem.isBuiltin}
             layerConfig={layerConfig}
             holdCompareActive={holdCompareActive}
             alignmentMode={alignmentMode}

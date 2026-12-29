@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { defineConfig } from 'vite';
@@ -16,9 +16,17 @@ export default defineConfig({
         const dir = options.dir!;
         const swPath = join(dir, 'sw.js');
         const template = readFileSync(swPath, 'utf8');
+        const problemsDir = join(dir, 'problems');
+        const problemFiles = existsSync(problemsDir)
+          ? readdirSync(problemsDir)
+              .filter((name) => /\.(png|jpe?g|webp|svg)$/i.test(name))
+              .sort()
+              .map((name) => `problems/${name}`)
+          : [];
         const files = [
           'index.html', 'manifest.json', 'icon-192.svg', 'icon-512.svg',
           ...Object.keys(bundle).filter((name) => name.startsWith('assets/')).sort(),
+          ...problemFiles,
         ];
         const revision = createHash('sha256').update(template);
         for (const file of files) revision.update(file).update(readFileSync(join(dir, file)));

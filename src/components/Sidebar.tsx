@@ -250,7 +250,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               </>
                             ) : prob.mode === 'image' ? (
                               <>
-                                <FileImage className="w-3 h-3" /> 真题叠合
+                                <FileImage className="w-3 h-3" /> {prob.isBuiltin ? '内置题图' : '真题叠合'}
                               </>
                             ) : (
                               <>

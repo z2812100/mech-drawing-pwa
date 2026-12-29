@@ -120,6 +120,8 @@ export interface ProblemRecord {
   baseImageKey?: string;
   answerImageKey?: string;
   originalImageKey?: string;
+  baseImageUrl?: string;
+  answerImageUrl?: string;
   filterSettings?: FilterSettings;
   answerAlignment: ImageAlignment;
   createdAt: number;
