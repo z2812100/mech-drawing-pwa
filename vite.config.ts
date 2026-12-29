@@ -1,9 +1,34 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   base: './',
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: 'mech-precache',
+      apply: 'build',
+      enforce: 'post',
+      writeBundle(options, bundle) {
+        const dir = options.dir!;
+        const swPath = join(dir, 'sw.js');
+        const template = readFileSync(swPath, 'utf8');
+        const files = [
+          'index.html', 'manifest.json', 'icon-192.svg', 'icon-512.svg',
+          ...Object.keys(bundle).filter((name) => name.startsWith('assets/')).sort(),
+        ];
+        const revision = createHash('sha256').update(template);
+        for (const file of files) revision.update(file).update(readFileSync(join(dir, file)));
+        const worker = template
+          .replace('__BUILD_ID__', revision.digest('hex').slice(0, 20))
+          .replace('/*__PRECACHE__*/ []', JSON.stringify(['./', ...files]));
+        writeFileSync(swPath, worker);
+      },
+    },
+  ],
   server: {
     host: true,
     port: 5173,

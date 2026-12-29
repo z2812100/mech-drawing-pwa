@@ -22,6 +22,7 @@ import {
   ToolMode,
   VectorScene,
 } from '../types';
+import { drawAnswer, fitScale } from '../utils/pageGeometry';
 import { dist2, pointInPolygon2D } from '../geometry/math';
 import {
   drawDraftingCompass,
@@ -389,26 +390,23 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       const h = el ? el.clientHeight : viewport.height;
       return screenToWorld(w / 2, h / 2);
     }, [screenToWorld, viewport.width, viewport.height]);
+    const fitted = useRef(true);
+    const fitZoom = fitScale(viewport.width, viewport.height, problem.worldWidth, problem.worldHeight);
+    const clampZoom = useCallback((value: number) =>
+      Math.max(MIN_ZOOM * fitZoom, Math.min(MAX_ZOOM * fitZoom, value)), [fitZoom]);
 
     const fitToScreen = useCallback(() => {
-      const el = containerRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 10 || rect.height < 10) return;
-      const padX = 40;
-      const padY = 40;
-      const availW = Math.max(100, rect.width - padX * 2);
-      const availH = Math.max(100, rect.height - padY * 2);
-      const scale = Math.max(
-        MIN_ZOOM,
-        Math.min(MAX_ZOOM, Math.min(availW / problem.worldWidth, availH / problem.worldHeight))
-      );
-      const panX = (rect.width - problem.worldWidth * scale) / 2;
-      const panY = (rect.height - problem.worldHeight * scale) / 2;
-      const nextCam = { panX, panY, zoom: scale };
-      setCamera(nextCam);
-      onZoomChange?.(scale);
-    }, [problem.worldWidth, problem.worldHeight, onZoomChange]);
+      fitted.current = true;
+      setCamera({
+        panX: (viewport.width - problem.worldWidth * fitZoom) / 2,
+        panY: (viewport.height - problem.worldHeight * fitZoom) / 2,
+        zoom: fitZoom,
+      });
+    }, [viewport.width, viewport.height, problem.worldWidth, problem.worldHeight, fitZoom]);
+
+    useEffect(() => {
+      onZoomChange?.(camera.zoom / fitZoom);
+    }, [camera.zoom, fitZoom, onZoomChange]);
 
     const zoomBy = useCallback(
       (factor: number) => {
@@ -417,19 +415,19 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         const rect = el.getBoundingClientRect();
         const cx = rect.width / 2;
         const cy = rect.height / 2;
+        fitted.current = false;
         setCamera((prev) => {
-          const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prev.zoom * factor));
+          const nextZoom = clampZoom(prev.zoom * factor);
           const ratio = nextZoom / prev.zoom;
           const nextCam = {
             zoom: nextZoom,
             panX: cx - (cx - prev.panX) * ratio,
             panY: cy - (cy - prev.panY) * ratio,
           };
-          onZoomChange?.(nextZoom);
           return nextCam;
         });
       },
-      [onZoomChange]
+      [clampZoom]
     );
 
     const setZoomExact = useCallback(
@@ -439,19 +437,19 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         const rect = el.getBoundingClientRect();
         const cx = rect.width / 2;
         const cy = rect.height / 2;
+        fitted.current = false;
         setCamera((prev) => {
-          const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, targetZoom));
+          const nextZoom = clampZoom(targetZoom * fitZoom);
           const ratio = nextZoom / prev.zoom;
           const nextCam = {
             zoom: nextZoom,
             panX: cx - (cx - prev.panX) * ratio,
             panY: cy - (cy - prev.panY) * ratio,
           };
-          onZoomChange?.(nextZoom);
           return nextCam;
         });
       },
-      [onZoomChange]
+      [clampZoom, fitZoom]
     );
 
     useImperativeHandle(
@@ -496,11 +494,14 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
     }, []);
 
     useEffect(() => {
+      fitted.current = true;
       setArcStage(null);
       setSelectedMaskId(null);
-      const timer = requestAnimationFrame(() => fitToScreen());
-      return () => cancelAnimationFrame(timer);
-    }, [problem.id, problem.worldWidth, problem.worldHeight, fitToScreen]);
+    }, [problem.id]);
+
+    useEffect(() => {
+      if (fitted.current) fitToScreen();
+    }, [problem.id, fitToScreen]);
 
     useEffect(() => {
       if (toolMode !== 'arc') setArcStage(null);
@@ -596,12 +597,13 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         ctx.save();
         ctx.globalAlpha = effectiveAnswerOpacity;
         if (problem.mode === 'vector' && vectorScene) {
-          const maxIdx = holdCompareActive
+          const fullAnswer = holdCompareActive || activeStepIndex < 0;
+          const maxIdx = fullAnswer
             ? vectorScene.steps.length - 1
             : Math.min(activeStepIndex, vectorScene.steps.length - 1);
           for (let i = 0; i <= maxIdx; i++) {
             const step = vectorScene.steps[i];
-            const isCurrent = !holdCompareActive && i === maxIdx;
+            const isCurrent = !fullAnswer && i === maxIdx;
             const prog = isCurrent ? stepProgress : 1;
             const totalPrims = step.primitives.length;
             for (let j = 0; j < totalPrims; j++) {
@@ -632,13 +634,7 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           );
           ctx.rotate((align.rotationDeg * Math.PI) / 180);
           ctx.scale(align.scale, align.scale);
-          ctx.drawImage(
-            answerImage,
-            -problem.worldWidth / 2,
-            -problem.worldHeight / 2,
-            problem.worldWidth,
-            problem.worldHeight
-          );
+          drawAnswer(ctx, answerImage, problem.worldWidth, problem.worldHeight, !!problem.originalImageKey);
           ctx.restore();
         }
         ctx.restore();
@@ -1085,6 +1081,16 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       const isPen = e.pointerType === 'pen';
       const isTouch = e.pointerType === 'touch';
 
+      // A palm can already be touching the page when the pencil lands.
+      // Keep instrument grips, but release all in-progress viewport gestures.
+      if (isPen) {
+        pinchRef.current = null;
+        panRef.current = null;
+        if (!rulerGestureRef.current && !compassGestureRef.current) {
+          handPointersRef.current.clear();
+        }
+      }
+
       // ----------------------------------------------------------------------
       // BRANCH A: HAND TOUCH ONLY -> COMPASS, RULER (WITH RAIL), AND VIEWPORT
       // ----------------------------------------------------------------------
@@ -1155,7 +1161,8 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           }
         }
 
-        // A3: Touch outside instruments -> 2-finger canvas pinch-zoom
+        // Explicit ruler/compass grips above remain usable with the other hand.
+        if (activeStrokeRef.current?.pointerType === 'pen') return;
         if (isTouch) {
           handPointersRef.current.set(e.pointerId, { x: pos.x, y: pos.y, type: e.pointerType });
 
@@ -1732,13 +1739,15 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
         }
       }
 
-      // 3. Active 2-finger Canvas Pinch-Zoom
+      // Ignore stray viewport motion while keeping the pen's world transform stable.
+      if (!isPen && activeStrokeRef.current?.pointerType === 'pen') return;
       if (!isPen && pinchRef.current && handPointersRef.current.size >= 2) {
         const pts = Array.from(handPointersRef.current.values());
         const curDist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
         const curMid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
         const { startDist, startMid, startCam } = pinchRef.current;
-        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, startCam.zoom * (curDist / startDist)));
+        fitted.current = false;
+        const nextZoom = clampZoom(startCam.zoom * (curDist / startDist));
         const worldMidX = (startMid.x - startCam.panX) / startCam.zoom;
         const worldMidY = (startMid.y - startCam.panY) / startCam.zoom;
         const nextCam = {
@@ -1747,7 +1756,6 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
           panY: curMid.y - worldMidY * nextZoom,
         };
         setCamera(nextCam);
-        onZoomChange?.(nextZoom);
         return;
       }
 
@@ -1765,6 +1773,7 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
 
       // 5. Canvas Pan
       if (panRef.current && panRef.current.pointerId === e.pointerId) {
+        fitted.current = false;
         const dx = pos.x - panRef.current.startX;
         const dy = pos.y - panRef.current.startY;
         setCamera({
@@ -2154,16 +2163,17 @@ export const DraftingCanvas = forwardRef<DraftingCanvasHandle, DraftingCanvasPro
       const rect = e.currentTarget.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
+      if (activeStrokeRef.current?.pointerType === 'pen') return;
+      fitted.current = false;
       const factor = e.deltaY < 0 ? 1.12 : 0.89;
       setCamera((prev) => {
-        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prev.zoom * factor));
+        const nextZoom = clampZoom(prev.zoom * factor);
         const ratio = nextZoom / prev.zoom;
         const nextCam = {
           zoom: nextZoom,
           panX: mx - (mx - prev.panX) * ratio,
           panY: my - (my - prev.panY) * ratio,
         };
-        onZoomChange?.(nextZoom);
         return nextCam;
       });
     };

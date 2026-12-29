@@ -1,3 +1,4 @@
+import { drawAnswer } from './pageGeometry';
 import {
   GridStyle,
   ImageAlignment,
@@ -101,7 +102,7 @@ export function exportCompositePng(opts: ExportCompositeOptions): void {
       ctx.translate(worldW / 2 + align.offsetX, worldH / 2 + align.offsetY);
       ctx.rotate((align.rotationDeg * Math.PI) / 180);
       ctx.scale(align.scale, align.scale);
-      ctx.drawImage(answerImage, -worldW / 2, -worldH / 2, worldW, worldH);
+      drawAnswer(ctx, answerImage, worldW, worldH, !!problem.originalImageKey);
       ctx.restore();
     }
     ctx.restore();

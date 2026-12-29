@@ -7,6 +7,7 @@ import {
   FilterTargetColor,
   ProblemRecord,
 } from '../types';
+import { contain } from '../utils/pageGeometry';
 import { canvasToPngBlob, processAnswerImageToCanvas } from '../utils/imageFilter';
 import { loadHtmlImageFromBlob, saveImageBlob, saveUserProblem } from '../storage/db';
 
@@ -64,8 +65,9 @@ export const ImageImportModal: React.FC<ImageImportModalProps> = ({
 
   // Load first selected file for live preview
   useEffect(() => {
-    if (singleFiles.length === 0) {
-      setPreviewImg(null);
+    setShowCompareOrig(false);
+    setPreviewImg(null);
+    if (!open || singleFiles.length === 0) {
       setPreviewOriginalUrl(null);
       return;
     }
@@ -76,9 +78,10 @@ export const ImageImportModal: React.FC<ImageImportModalProps> = ({
     img.onload = () => setPreviewImg(img);
     img.src = url;
     return () => {
+      img.onload = null;
       URL.revokeObjectURL(url);
     };
-  }, [singleFiles]);
+  }, [open, singleFiles]);
 
   // Re-render real-time preview canvas whenever filter settings change
   useEffect(() => {
@@ -92,7 +95,7 @@ export const ImageImportModal: React.FC<ImageImportModalProps> = ({
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(processed, 0, 0);
     }
-  }, [previewImg, filterSettings]);
+  }, [previewImg, filterSettings, tab, open]);
 
   if (!open) return null;
 
@@ -127,8 +130,7 @@ export const ImageImportModal: React.FC<ImageImportModalProps> = ({
           const img = await loadHtmlImageFromBlob(file);
           const w = img.naturalWidth || 1200;
           const h = img.naturalHeight || 840;
-          const worldW = 1200;
-          const worldH = Math.max(480, Math.min(2200, Math.round((1200 * h) / w)));
+          const { width: worldW, height: worldH } = contain(w, h);
 
           const id = `prob-${now}-${i}-${Math.random().toString(36).slice(2, 6)}`;
           const originalKey = `${id}-orig`;
@@ -185,8 +187,7 @@ export const ImageImportModal: React.FC<ImageImportModalProps> = ({
         const blankImg = await loadHtmlImageFromBlob(blankFile);
         const w = blankImg.naturalWidth || 1200;
         const h = blankImg.naturalHeight || 840;
-        const worldW = 1200;
-        const worldH = Math.max(480, Math.min(2200, Math.round((1200 * h) / w)));
+        const { width: worldW, height: worldH } = contain(w, h);
 
         const id = `prob-${now}-${Math.random().toString(36).slice(2, 6)}`;
         const baseKey = `${id}-base`;
@@ -491,13 +492,21 @@ export const ImageImportModal: React.FC<ImageImportModalProps> = ({
                       </span>
                       <button
                         type="button"
-                        onPointerDown={() => setShowCompareOrig(true)}
+                        title="按住查看原图，松开恢复去线预览"
+                        onPointerDown={(event) => {
+                          event.currentTarget.setPointerCapture(event.pointerId);
+                          setShowCompareOrig(true);
+                        }}
                         onPointerUp={() => setShowCompareOrig(false)}
-                        onPointerLeave={() => setShowCompareOrig(false)}
-                        onClick={() => setShowCompareOrig((v) => !v)}
+                        onPointerCancel={() => setShowCompareOrig(false)}
+                        onLostPointerCapture={() => setShowCompareOrig(false)}
+                        onKeyDown={(e) => { if (e.key === ' ' || e.key === 'Enter') setShowCompareOrig(true); }}
+                        onKeyUp={() => setShowCompareOrig(false)}
+                        onBlur={() => setShowCompareOrig(false)}
+                        style={{ touchAction: 'none' }}
                         className="px-3 py-1 rounded-lg bg-white border border-slate-300 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
                       >
-                        {showCompareOrig ? '查看去线后效果' : '对比原图'}
+                        {showCompareOrig ? '松开恢复预览' : '对比原图'}
                       </button>
                     </div>
                     <div className="rounded-xl bg-white border border-slate-200 overflow-hidden max-h-[340px] flex items-center justify-center">
@@ -507,12 +516,11 @@ export const ImageImportModal: React.FC<ImageImportModalProps> = ({
                           alt="原图预览"
                           className="max-h-[340px] w-auto object-contain"
                         />
-                      ) : (
-                        <canvas
-                          ref={previewCanvasRef}
-                          className="max-h-[340px] max-w-full w-auto h-auto object-contain"
-                        />
-                      )}
+                      ) : null}
+                      <canvas
+                        ref={previewCanvasRef}
+                        className={showCompareOrig ? 'hidden' : 'max-h-[340px] max-w-full w-auto h-auto object-contain'}
+                      />
                     </div>
                   </div>
                 </div>

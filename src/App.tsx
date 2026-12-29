@@ -103,11 +103,22 @@ export const App: React.FC = () => {
     radiusLocked: false,
   });
 
-  // Active problem strokes, masks, undo/redo history
-  const [strokes, setStrokes] = useState<StrokeEntity[]>([]);
-  const [masks, setMasks] = useState<MaskRect[]>([]);
-  const [undoStack, setUndoStack] = useState<StrokeEntity[][]>([]);
-  const [redoStack, setRedoStack] = useState<StrokeEntity[][]>([]);
+  type Editor = {
+    key: string;
+    strokes: StrokeEntity[];
+    masks: MaskRect[];
+    undoStack: StrokeEntity[][];
+    redoStack: StrokeEntity[][];
+  };
+  const [generation, setGeneration] = useState(0);
+  const [restoring, setRestoring] = useState(false);
+  const [editor, setEditor] = useState<Editor>({
+    key: '', strokes: [], masks: [], undoStack: [], redoStack: [],
+  });
+  const current = useRef(editor);
+  const { strokes, masks, undoStack, redoStack } = editor;
+  const pending = useRef(new Set<Promise<void>>());
+  const failedWrites = useRef(new Set<string>());
 
   // Loaded HTMLImageElements for Mode B
   const [baseImage, setBaseImage] = useState<HTMLImageElement | null>(null);
@@ -134,7 +145,6 @@ export const App: React.FC = () => {
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
 
   const canvasRef = useRef<DraftingCanvasHandle>(null);
-  const saveTimerRef = useRef<number | null>(null);
   const animStateRef = useRef({ stepIndex: -1, progress: 1 });
   animStateRef.current.stepIndex = activeStepIndex;
   animStateRef.current.progress = stepProgress;
@@ -178,11 +188,11 @@ export const App: React.FC = () => {
     return getVectorScene(activeProblem.vectorSceneId, q3Variant);
   }, [activeProblem.mode, activeProblem.vectorSceneId, q3Variant]);
 
-  // Load workspace strokes, masks, and Mode B images when active problem changes
+  // A restore can replace the content behind unchanged problem and image keys.
+  const editorKey = generation + ':' + activeProblem.id;
+  const ready = !restoring && editor.key === editorKey;
   useEffect(() => {
     let cancelled = false;
-    setUndoStack([]);
-    setRedoStack([]);
     setAlignmentMode(false);
     setHoldCompareActive(false);
     setIsPlaying(false);
@@ -201,14 +211,15 @@ export const App: React.FC = () => {
     getWorkspace(activeProblem.id)
       .then((ws) => {
         if (cancelled) return;
-        setStrokes(ws?.strokes || []);
-        setMasks(ws?.masks || []);
+        const loaded: Editor = {
+          key: editorKey, strokes: ws?.strokes || [], masks: ws?.masks || [],
+          undoStack: [], redoStack: [],
+        };
+        current.current = loaded;
+        setEditor(loaded);
       })
       .catch(() => {
-        if (!cancelled) {
-          setStrokes([]);
-          setMasks([]);
-        }
+        if (!cancelled) showToast('读取画迹失败，请检查本地存储后重新打开本题');
       });
 
     if (activeProblem.mode === 'image') {
@@ -242,36 +253,42 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [activeProblem.id, activeProblem.mode, activeProblem.baseImageKey, activeProblem.answerImageKey]);
+  }, [editorKey, activeProblem.id, activeProblem.mode, activeProblem.baseImageKey, activeProblem.answerImageKey, showToast]);
 
-  // Debounced workspace save to IndexedDB
-  const persistWorkspace = useCallback(
-    (problemId: string, nextStrokes: StrokeEntity[], nextMasks: MaskRect[]) => {
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = window.setTimeout(() => {
-        saveWorkspace({
-          problemId,
-          strokes: nextStrokes,
-          masks: nextMasks,
-          updatedAt: Date.now(),
-        }).catch((err) => console.error('Failed saving workspace:', err));
-      }, 280);
-    },
-    []
-  );
+  // Submit each completed edit immediately. IndexedDB serializes transactions on
+  // the workspace store, including a subsequent read when switching back.
+  const commitEditor = useCallback((next: Editor) => {
+    if (!ready || next.key !== editorKey) return;
+    current.current = next;
+    setEditor(next);
+    const problemId = activeProblem.id;
+    const task = saveWorkspace({
+      problemId, strokes: next.strokes, masks: next.masks, updatedAt: Date.now(),
+    }).then(() => {
+      failedWrites.current.delete(problemId);
+    }).catch(() => {
+      failedWrites.current.add(problemId);
+      showToast('画迹保存失败，请检查可用空间并重试，暂勿刷新');
+    });
+    pending.current.add(task);
+    void task.then(() => pending.current.delete(task));
+  }, [activeProblem.id, editorKey, ready, showToast]);
 
-  // Stroke History Mutations
+  const waitForWrites = async () => {
+    await Promise.all([...pending.current]);
+    if (failedWrites.current.size) throw new Error('存在未保存的画迹，请检查本地存储');
+  };
+
   const applyStrokesMutation = useCallback(
     (updater: (prev: StrokeEntity[]) => StrokeEntity[]) => {
-      setStrokes((prev) => {
-        const next = updater(prev);
-        setUndoStack((u) => [...u.slice(-(MAX_HISTORY - 1)), prev]);
-        setRedoStack([]);
-        persistWorkspace(activeProblem.id, next, masks);
-        return next;
+      const prev = current.current;
+      commitEditor({
+        ...prev, strokes: updater(prev.strokes),
+        undoStack: [...prev.undoStack.slice(-(MAX_HISTORY - 1)), prev.strokes],
+        redoStack: [],
       });
     },
-    [activeProblem.id, masks, persistWorkspace]
+    [commitEditor]
   );
 
   const handleCommitStroke = useCallback(
@@ -297,26 +314,22 @@ export const App: React.FC = () => {
   );
 
   const handleUndo = useCallback(() => {
-    setUndoStack((u) => {
-      if (u.length === 0) return u;
-      const previous = u[u.length - 1];
-      setRedoStack((r) => [...r, strokes]);
-      setStrokes(previous);
-      persistWorkspace(activeProblem.id, previous, masks);
-      return u.slice(0, -1);
+    const prev = current.current;
+    if (!prev.undoStack.length) return;
+    commitEditor({
+      ...prev, strokes: prev.undoStack[prev.undoStack.length - 1],
+      undoStack: prev.undoStack.slice(0, -1), redoStack: [...prev.redoStack, prev.strokes],
     });
-  }, [strokes, activeProblem.id, masks, persistWorkspace]);
+  }, [commitEditor]);
 
   const handleRedo = useCallback(() => {
-    setRedoStack((r) => {
-      if (r.length === 0) return r;
-      const restored = r[r.length - 1];
-      setUndoStack((u) => [...u, strokes]);
-      setStrokes(restored);
-      persistWorkspace(activeProblem.id, restored, masks);
-      return r.slice(0, -1);
+    const prev = current.current;
+    if (!prev.redoStack.length) return;
+    commitEditor({
+      ...prev, strokes: prev.redoStack[prev.redoStack.length - 1],
+      undoStack: [...prev.undoStack, prev.strokes], redoStack: prev.redoStack.slice(0, -1),
     });
-  }, [strokes, activeProblem.id, masks, persistWorkspace]);
+  }, [commitEditor]);
 
   const handleClearStrokes = useCallback(() => {
     if (strokes.length === 0) return;
@@ -325,11 +338,8 @@ export const App: React.FC = () => {
   }, [strokes.length, applyStrokesMutation, showToast]);
 
   const handleChangeMasks = useCallback(
-    (nextMasks: MaskRect[]) => {
-      setMasks(nextMasks);
-      persistWorkspace(activeProblem.id, strokes, nextMasks);
-    },
-    [activeProblem.id, strokes, persistWorkspace]
+    (masks: MaskRect[]) => commitEditor({ ...current.current, masks }),
+    [commitEditor]
   );
 
   const handleChangeAlignment = useCallback(
@@ -341,9 +351,16 @@ export const App: React.FC = () => {
         updatedAt: Date.now(),
       };
       setUserProblems((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      saveUserProblem(updated).catch(() => undefined);
+      const task = saveUserProblem(updated).then(() => {
+        failedWrites.current.delete('align:' + updated.id);
+      }).catch(() => {
+        failedWrites.current.add('align:' + updated.id);
+        showToast('答案对齐参数保存失败，请检查可用空间');
+      });
+      pending.current.add(task);
+      void task.then(() => pending.current.delete(task));
     },
-    [activeProblem]
+    [activeProblem, showToast]
   );
 
   // Mode A Smooth Step Animation Loop (StrictMode-safe via refs)
@@ -491,6 +508,7 @@ export const App: React.FC = () => {
   // Backup Export / Import (JSON)
   const handleExportBackup = async () => {
     try {
+      await waitForWrites();
       const payload = await buildBackupPayload(prefs);
       const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -507,10 +525,15 @@ export const App: React.FC = () => {
   };
 
   const handleImportBackup = async (file: File) => {
+    setRestoring(true);
     try {
+      await waitForWrites();
       const text = await file.text();
       const payload = JSON.parse(text) as BackupPayload;
       const restoredPrefs = await restoreBackupPayload(payload);
+      // Invalidate the editor only after a successful transaction. If a file
+      // fails validation, leave the active drawing and undo history intact.
+      setGeneration((n) => n + 1);
       if (restoredPrefs) {
         setPrefs((prev) => ({ ...prev, ...restoredPrefs }));
       }
@@ -519,6 +542,8 @@ export const App: React.FC = () => {
       showToast(`备份导入成功，共恢复 ${list.length} 道自定义题目！`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '导入备份失败：文件格式错误');
+    } finally {
+      setRestoring(false);
     }
   };
 
@@ -606,6 +631,7 @@ export const App: React.FC = () => {
   }, [activeProblem.worldWidth, activeProblem.worldHeight]);
 
   const handleExportPng = (includeAnswer: boolean) => {
+    if (!ready) return;
     exportCompositePng({
       problem: activeProblem,
       paperStyle: prefs.paperStyle,
@@ -693,8 +719,8 @@ export const App: React.FC = () => {
           gridStyle={prefs.gridStyle}
           baseLineWidth={prefs.baseLineWidth}
           eraserPixelRadius={prefs.eraserPixelRadius}
-          canUndo={undoStack.length > 0}
-          canRedo={redoStack.length > 0}
+          canUndo={ready && undoStack.length > 0}
+          canRedo={ready && redoStack.length > 0}
           showMaskTool={activeProblem.mode === 'image'}
           onSelectTool={setToolMode}
           onSelectPreset={setLinePreset}
@@ -733,7 +759,8 @@ export const App: React.FC = () => {
 
         {/* Center Multi-Layer Drafting Canvas */}
         <main className="flex-1 relative min-w-0 h-full overflow-hidden">
-          <DraftingCanvas
+          {ready && <DraftingCanvas
+            key={editorKey}
             ref={canvasRef}
             problem={activeProblem}
             vectorScene={vectorScene}
@@ -769,7 +796,7 @@ export const App: React.FC = () => {
             onChangeRuler={setRuler}
             onChangeCompass={setCompass}
             onZoomChange={setZoom}
-          />
+          />}
 
           {/* Floating Physical Ruler / Backing Rail / Compass Bar */}
           <RulerToolbar
@@ -1031,6 +1058,7 @@ export const App: React.FC = () => {
         onImported={handleImportedProblems}
       />
 
+      {restoring && <div role="status" className="fixed inset-0 z-[100] grid place-items-center bg-white/90">正在恢复题库与画迹…</div>}
       {/* Subtle Toast Feedback */}
       {toast && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 text-white text-xs font-medium px-4 py-2 rounded-full shadow-xl pointer-events-none">

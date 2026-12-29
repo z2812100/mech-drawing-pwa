@@ -189,22 +189,6 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         {/* Palm Rejection / Pencil-Only Mode Toggle */}
         <button
           type="button"
-          onClick={onTogglePracticeRealism}
-          className={`h-10 px-3 rounded-xl text-xs font-semibold shadow-md border flex items-center gap-1.5 ${
-            practiceRealism === 'exam-sim'
-              ? 'bg-amber-600 text-white border-amber-600'
-              : 'bg-white/95 text-slate-700 border-slate-300'
-          }`}
-        >
-          {practiceRealism === 'exam-sim' ? (
-            <GraduationCap className="w-3.5 h-3.5" />
-          ) : (
-            <Zap className="w-3.5 h-3.5" />
-          )}
-          <span>{practiceRealism === 'exam-sim' ? '考场仿真' : '快捷辅助'}</span>
-        </button>
-        <button
-          type="button"
           onClick={onTogglePencilOnly}
           className={`h-10 px-2.5 sm:px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition active:scale-95 ${
             pencilOnly

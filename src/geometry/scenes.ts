@@ -703,7 +703,17 @@ export function buildSceneQ3A(variant: Q3Variant = 'solid-solid'): VectorScene {
   if (variant === 'solid-solid') {
     // V-view vertical cylinder + protruding horizontal cylinder outer ends
     basePrimitives.push(
-      { kind: 'polyline', points: [projectV({ x: cx + R, y: cy, z: 0 }, origin), projectV({ x: cx + R, y: cy, z: H }, origin), projectV({ x: cx - R, y: cy, z: H }, origin), projectV({ x: cx - R, y: cy, z: 0 }, origin)], closed: true, role: 'visible' },
+      // The horizontal solid interrupts both silhouette generators. End each
+      // visible portion precisely where the projected intersection begins.
+      ...[1, -1].map((sign): VectorPrimitive => {
+        const z = sign === 1 ? H : 0;
+        const rim = z0 + sign * r;
+        const at = (x: number, level: number) => projectV({ x, y: cy, z: level }, origin);
+        return {
+          kind: 'polyline', role: 'visible',
+          points: [at(cx + R, rim), at(cx + R, z), at(cx - R, z), at(cx - R, rim)],
+        };
+      }),
       // Left protruding horizontal cylinder
       { kind: 'polyline', points: [projectV({ x: cx + R, y: cy, z: z0 + r }, origin), projectV({ x: cx + Lx, y: cy, z: z0 + r }, origin), projectV({ x: cx + Lx, y: cy, z: z0 - r }, origin), projectV({ x: cx + R, y: cy, z: z0 - r }, origin)], role: 'visible' },
       // Right protruding horizontal cylinder

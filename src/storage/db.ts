@@ -71,8 +71,9 @@ function txPromise<T>(
         const tx = db.transaction(storeName, mode);
         const store = tx.objectStore(storeName);
         const req = fn(store);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
+        // A successful put can still be rolled back until the transaction commits.
+        tx.oncomplete = () => resolve(req.result);
+        tx.onabort = () => reject(tx.error || req.error || new Error('本地存储事务中止'));
       })
   );
 }
@@ -247,27 +248,41 @@ export async function buildBackupPayload(preferences: AppPreferences): Promise<B
 }
 
 export async function restoreBackupPayload(payload: BackupPayload): Promise<AppPreferences> {
-  if (!payload || payload.version !== 1 || !Array.isArray(payload.problems)) {
+  if (!payload || payload.version !== 1 || !Array.isArray(payload.problems) ||
+      !Array.isArray(payload.workspaces ?? []) ||
+      (payload.workspaces ?? []).some((ws) => !ws || typeof ws.problemId !== 'string' ||
+        !Array.isArray(ws.strokes) || !Array.isArray(ws.masks) ||
+        ws.strokes.some((stroke) => !stroke || !Array.isArray(stroke.points))) ||
+      payload.problems.some((p) => !p || typeof p.id !== 'string' ||
+        !p.answerAlignment || !(p.worldWidth > 0) || !(p.worldHeight > 0))) {
     throw new Error('备份文件格式无效或版本不兼容');
   }
 
-  if (payload.images && typeof payload.images === 'object') {
-    for (const [key, dataUrl] of Object.entries(payload.images)) {
-      const blob = await dataUrlToBlob(dataUrl);
-      const img = await loadHtmlImageFromBlob(blob);
-      await saveImageBlob(key, blob, img.naturalWidth, img.naturalHeight);
+  // Decode before opening the transaction: a broken image must not leave a
+  // half-restored question, and image decoding can outlive an IDB transaction.
+  const images: RawStoredImageRecord[] = [];
+  for (const [key, dataUrl] of Object.entries(payload.images || {})) {
+    const blob = await dataUrlToBlob(dataUrl);
+    const img = await loadHtmlImageFromBlob(blob);
+    images.push({
+      key, bytes: await blobToUint8Array(blob), mimeType: blob.type,
+      width: img.naturalWidth, height: img.naturalHeight, updatedAt: Date.now(),
+    });
+  }
+
+  const db = await openDB();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_IMAGES, STORE_PROBLEMS, STORE_WORKSPACES], 'readwrite');
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error('题库恢复未完成'));
+    try {
+      for (const image of images) tx.objectStore(STORE_IMAGES).put(image);
+      for (const problem of payload.problems) tx.objectStore(STORE_PROBLEMS).put(problem);
+      for (const ws of payload.workspaces || []) tx.objectStore(STORE_WORKSPACES).put(ws);
+    } catch (error) {
+      tx.abort();
+      reject(error);
     }
-  }
-
-  for (const problem of payload.problems) {
-    await saveUserProblem(problem);
-  }
-
-  if (Array.isArray(payload.workspaces)) {
-    for (const ws of payload.workspaces) {
-      await saveWorkspace(ws);
-    }
-  }
-
+  });
   return payload.preferences;
 }
