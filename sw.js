@@ -1,37 +1,35 @@
-const CACHE_NAME = 'mech-drawing-pwa-v5';
-const STATIC_ASSETS = ['./', './index.html', './manifest.json', './icon-192.svg', './icon-512.svg'];
+// Vite fills both placeholders from the finished production bundle.
+const SCOPE = self.registration.scope;
+const PREFIX = 'mech-drawing-pwa:' + encodeURIComponent(SCOPE) + ':';
+const CACHE_NAME = PREFIX + '2fd7b8111387e13eb92c';
+const ASSETS = ["./","index.html","manifest.json","icon-192.svg","icon-512.svg","assets/index-DV6MtoV8.css","assets/index-DXfngPbW.js"];
+const urls = new Set(ASSETS.map((name) => new URL(name, SCOPE).href));
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => undefined)
-  );
-  self.skipWaiting();
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    await cache.addAll([...urls].map((url) => new Request(url, { cache: 'reload' })));
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
-  );
-  self.clients.claim();
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys
+      .filter((key) => key.startsWith(PREFIX) && key !== CACHE_NAME)
+      .map((key) => caches.delete(key)));
+    await self.clients.claim();
+  })());
 });
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/@') || url.pathname.includes('node_modules')) return;
-
-  event.respondWith(
-    fetch(event.request)
-      .then((response) => {
-        if (response && response.status === 200) {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
-        }
-        return response;
-      })
-      .catch(() => caches.match(event.request))
-  );
+  url.search = '';
+  if (!urls.has(url.href)) return;
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    return (await cache.match(url.href)) || fetch(event.request);
+  })());
 });
